@@ -203,7 +203,7 @@ class RateReceiver:
             if len(data) != 10:
                 return
             hz, seconds = struct.unpack("<HH", data[6:])
-            if hz not in (5, 10, 30) or not 1 <= seconds <= 60:
+            if hz not in (5, 10, 25, 30) or not 1 <= seconds <= 60:
                 return
             if run_id == self.run_id:
                 self.report()
@@ -302,7 +302,7 @@ class RateReceiver:
         if self.phase == 3:
             packet += self.final_diagnostics
         if self.run_reader_mode is not None:
-            packet += bytes((6, self.run_reader_mode))
+            packet += bytes((7, self.run_reader_mode))
         try:
             self.send(packet)
             self.report_pending = False
@@ -372,7 +372,7 @@ def main():
                 ready_at = now
                 print("RATE_TEST_READY:", node.robot_id)
                 print("RATE_TEST_WINDOW: 5 minutes; no motor commands; Python backend")
-                print("RATE_TEST_REVISION: 6; bounded buffered BLE experiment")
+                print("RATE_TEST_REVISION: 7; 5/10/25/30 Hz; buffered BLE experiment")
                 print("RATE_TEST_READER:", ("stdin-bytewise", "ble-uart-buffered-32", "ble-data")[transport.reader_mode_id])
             elif time.ticks_diff(now, started) > 15000:
                 raise RuntimeError("Team handshake timed out")

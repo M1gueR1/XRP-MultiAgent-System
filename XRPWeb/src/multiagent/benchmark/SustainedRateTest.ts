@@ -16,7 +16,8 @@ export interface RateSample {
 
 export interface SustainedRateResult {
   version: 2;
-  kind: "physical-single-xrp-synthetic-load";
+  kind: "physical-single-xrp-synthetic-load" | "physical-cohort-xrp-synthetic-load";
+  cohortSessionIds?: string[];
   runId: number;
   robotId: number;
   robotName: string;
@@ -62,6 +63,8 @@ export interface SustainedRateOptions {
   intervalConfirmed: boolean;
   durationSeconds?: number;
   requestedHz?: number;
+  /** Internal shared arming barrier for the two-robot runner. */
+  cohort?: { sessionIds: string[]; synchronize: () => Promise<number> };
   onProgress: (phase: "arming" | "sending" | "draining" | "finishing", fraction: number, receiver?: RateReceiverReport) => void;
 }
 
@@ -71,12 +74,17 @@ const sleep = () => new Promise<void>((resolve) => setTimeout(resolve, 5));
 export async function runSustainedRateTest(fleet: RobotFleetManager, options: SustainedRateOptions): Promise<SustainedRateResult> {
   const duration = options.durationSeconds ?? 60;
   const hz = options.requestedHz ?? RATE_TEST_HZ;
-  if (!RATE_TEST_RATES.some((rate) => rate === hz)) throw new RangeError("Rate must be 5, 10 or 30 Hz.");
+  if (!RATE_TEST_RATES.some((rate) => rate === hz)) throw new RangeError("Rate must be 5, 10, 25 or 30 Hz.");
   if (!Number.isInteger(duration) || duration < 1 || duration > 60) throw new RangeError("Duration must be 1 to 60 seconds.");
   if (!options.intervalConfirmed) throw new Error("Confirm the observed 15 ms Windows interval first.");
   const robots = fleet.getReadySessions();
-  if (robots.length !== 1 || robots[0].robotId !== options.robotId) throw new Error("30 Hz test requires exactly one ready XRP.");
-  const robot = robots[0], transport = robot.transport;
+  const expected = options.cohort?.sessionIds;
+  if (expected ? expected.length !== 2 || new Set(expected).size !== 2 || robots.length !== 2 || robots.some((r) => !expected.includes(r.sessionId))
+    : robots.length !== 1 || robots[0].robotId !== options.robotId) throw new Error("Rate test requires the exact selected ready XRP sessions.");
+  const robot = robots.find((r) => r.robotId === options.robotId);
+  if (!robot) throw new Error("Selected XRP is not ready.");
+  const transport = robot.transport;
+  const readyCount = expected?.length ?? 1;
   if (transport.runtimeChannel !== "ble-uart" && transport.runtimeChannel !== "ble-data") throw new Error("A Bluetooth XRP is required; USB is power only.");
   if (options.uartWithoutResponse && (!transport.supportsRuntimeUartWithoutResponse || !transport.useRuntimeUartWithoutResponse || transport.runtimeChannel !== "ble-uart")) {
     throw new Error("UART without-response writes are not available on this XRP.");
@@ -84,7 +92,7 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
   if (activeSessions.has(robot.sessionId)) throw new Error("A rate test is already running on this session.");
   const runId = crypto.getRandomValues(new Uint32Array(1))[0];
   const result: SustainedRateResult = {
-    version: 2, kind: "physical-single-xrp-synthetic-load", runId, robotId: options.robotId,
+    version: 2, kind: options.cohort ? "physical-cohort-xrp-synthetic-load" : "physical-single-xrp-synthetic-load", cohortSessionIds: expected, runId, robotId: options.robotId,
     robotName: robot.alias, hardwareIdentity: robot.hardwareIdentity, sessionId: robot.sessionId,
     startedAt: new Date().toISOString(), finalReportTimeoutMs: 20000,
     status: "running", requestedHz: hz, durationSeconds: duration,
@@ -122,8 +130,8 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
     if (typeof document !== "undefined" && document.visibilityState === "hidden") throw new Error("Browser tab was hidden. The timed test is incomplete.");
     const ready = fleet.getReadySessions();
     if (!sameLink()) sessionFailure("Bluetooth link disconnected or the selected session was replaced.");
-    if (ready.some((entry) => entry.sessionId !== result.sessionId || entry.robotId !== options.robotId)) sessionFailure("Another ready XRP appeared.");
-    if (!allowNotReady && (ready.length !== 1 || ready[0].sessionId !== result.sessionId)) sessionFailure("XRP runtime is no longer ready; this is not necessarily a Bluetooth disconnect.");
+    if (ready.some((entry) => expected ? !expected.includes(entry.sessionId) : entry.sessionId !== result.sessionId || entry.robotId !== options.robotId)) sessionFailure("Another ready XRP appeared.");
+    if (!allowNotReady && (ready.length !== readyCount || !ready.some((r) => r.sessionId === result.sessionId))) sessionFailure("XRP runtime is no longer ready; this is not necessarily a Bluetooth disconnect.");
     if (writeFailure) throw new Error(writeFailure);
     if (receiverProblem) throw new Error(receiverProblem);
   };
@@ -183,17 +191,24 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
     });
     phase = "arming-runtime";
     options.onProgress("arming", 0);
-    await waitFor(() => fleet.getReadySessions().length === 1, 8000, "XRP runtime did not become ready during setup.");
+    await waitFor(() => fleet.getReadySessions().length === readyCount, 8000, "XRP runtime did not become ready during setup.");
     phase = "arming-control";
     startAttempted = true;
     await control(RateTestOp.START, duration);
     phase = "arming-receiver";
     await waitFor(() => result.receiver?.phase === "armed", 8000, "Receiver did not confirm START. It may be busy, stopped, or not receiving the test topic; RATE_TEST_READY alone is not the START confirmation.");
     phase = "arming-runtime";
-    await waitFor(() => fleet.getReadySessions().length === 1, 8000, "XRP runtime stopped being ready during setup.");
+    await waitFor(() => fleet.getReadySessions().length === readyCount, 8000, "XRP runtime stopped being ready during setup.");
+    let sharedStart: number | undefined;
+    if (options.cohort) {
+      phase = "arming-cohort";
+      let joined = false;
+      void options.cohort.synchronize().then((start) => { sharedStart = start; joined = true; });
+      await waitFor(() => joined, 10000, "The other XRP did not finish arming.");
+    }
     phase = "sending";
-    const start = performance.now(), total = duration * hz, period = 1000 / hz;
-    result.sendStartedAt = new Date().toISOString();
+    const start = sharedStart ?? performance.now(), total = duration * hz, period = 1000 / hz;
+    result.sendStartedAt = new Date(Date.now() + start - performance.now()).toISOString();
     let slot = 0, nextProgress = 0;
     while (slot < total) {
       current();

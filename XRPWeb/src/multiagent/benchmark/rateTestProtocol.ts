@@ -1,7 +1,7 @@
 // Private experiment topic, deliberately separate from drive and classroom messages.
 export const RATE_TEST_TOPIC = 0x7f30;
 export const RATE_TEST_HZ = 30;
-export const RATE_TEST_RATES = [5, 10, 30] as const;
+export const RATE_TEST_RATES = [5, 10, 25, 30] as const;
 // Cumulative robot-clock microseconds; nested stages overlap, do not sum them.
 export const RATE_DIAGNOSTIC_KEYS = ["streamBytes", "readCalls", "readUs", "decodedFrames", "decodeUs", "transportUs", "nodePollCalls", "nodePollUs", "nodePollMaxUs", "loopGapMaxUs", "droppedChunks", "handlerUs", "writeUs"] as const;
 export type RateDiagnostics = Record<typeof RATE_DIAGNOSTIC_KEYS[number], number>;
@@ -56,7 +56,7 @@ export function decodeRateReport(bytes: Uint8Array): RateReceiverReport | undefi
   const metadataOffset = hasDiagnostics ? diagnosticLength : 35;
   const receiverRevision = hasMetadata ? bytes[metadataOffset] : undefined;
   const readerMode = hasMetadata ? READER_MODES[bytes[metadataOffset + 1]] : undefined;
-  if (hasMetadata && (receiverRevision !== 6 || !readerMode)) return;
+  if (hasMetadata && (receiverRevision !== 6 && receiverRevision !== 7 || !readerMode)) return;
   const diagnostics = hasDiagnostics ? Object.fromEntries(RATE_DIAGNOSTIC_KEYS.map((key, i) => [key, view.getUint32(35 + i * 4, true)])) as RateDiagnostics : undefined;
   const received = view.getUint16(7, true), withinWindow = view.getUint16(9, true);
   const afterWindow = view.getUint16(33, true), lastSequence = view.getUint16(17, true);

@@ -141,14 +141,14 @@ class RateReceiverTests(unittest.TestCase):
         self.assertTrue(any(decode_message(decode_xpp(data)[1]).kind == KIND_HEARTBEAT for data in writes))
         final = decode_message(decode_xpp(writes[-1])[1]).payload
         self.assertEqual(len(final), 89)
-        self.assertEqual(final[-2:], b"\x06\x01")
+        self.assertEqual(final[-2:], b"\x07\x01")
         frozen = final
         self.now += 1001
         receiver.poll()
         self.assertEqual(decode_message(decode_xpp(writes[-1])[1]).payload, frozen)
 
     def test_lower_rates_keep_final_diagnostics_frozen_and_buffers_bounded(self):
-        for hz in (5, 10):
+        for hz in (5, 10, 25):
             d = ReceiveDiagnostics(lambda: self.now * 1000, lambda a, b: a - b)
             receiver = RateReceiver(self.sent.append, lambda: self.now, lambda a, b: a - b, d)
             receiver.handle(packet(1, body=struct.pack("<HH", hz, 60)))

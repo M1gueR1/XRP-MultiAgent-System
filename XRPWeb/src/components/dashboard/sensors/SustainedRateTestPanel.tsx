@@ -4,6 +4,7 @@ import { FaDownload, FaPlay, FaStop, FaTimes, FaTachometerAlt } from "react-icon
 import { saveAs } from "file-saver";
 import type { FleetSnapshot, RobotFleetManager } from "@/multiagent";
 import { runSustainedRateTest, type SustainedRateResult } from "@/multiagent/benchmark/SustainedRateTest";
+import DualRateTestPanel from "./DualRateTestPanel";
 
 export default function SustainedRateTestPanel({ snapshot, fleet, busy, onBusyChange }: {
   snapshot: FleetSnapshot; fleet: RobotFleetManager; busy: boolean; onBusyChange: (busy: boolean) => void;
@@ -52,6 +53,7 @@ export default function SustainedRateTestPanel({ snapshot, fleet, busy, onBusyCh
   };
   const button = "rounded border border-[#fde047] px-3 py-1 text-[#fef9c3] disabled:opacity-40";
   return <>
+    <DualRateTestPanel snapshot={snapshot} fleet={fleet} busy={busy} onBusyChange={onBusyChange} />
     <button type="button" disabled={busy || !bluetooth} className={`flex items-center gap-2 ${button}`} onClick={() => setOpen(true)}><FaTachometerAlt />30 Hz test</button>
     {open && createPortal(<div className="fixed inset-0 z-[110] flex items-center justify-center bg-[#000000]/70 p-4">
       <div role="dialog" aria-modal="true" aria-labelledby="rate-test-title" className="max-h-[90vh] w-full max-w-lg overflow-auto rounded border border-[#fde047] bg-[#000000] p-4 text-[#ffffff]" onKeyDown={(event) => { if (event.key === "Escape" && !running) setOpen(false); }}>

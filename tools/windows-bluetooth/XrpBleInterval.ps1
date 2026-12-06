@@ -6,6 +6,7 @@ param(
     [ValidateRange(3, 300)][int]$HoldSeconds = 30,
     [ValidateRange(1, 30)][int]$RecoverySeconds = 10,
     [switch]$RttTest,
+    [switch]$FunctionsOnly,
     [string]$OutputDirectory
 )
 
@@ -78,6 +79,8 @@ function Save-XrpIntervalReport {
     } finally { $stream.Dispose() }
     Write-Host "REPORT: $path" -ForegroundColor Cyan
 }
+
+if ($FunctionsOnly) { return }
 
 $native = @{ profile = $null; observation = $null }
 $report = $null
