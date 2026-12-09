@@ -118,7 +118,7 @@ describe("bounded single-XRP 30 Hz experiment", () => {
       expect(!!decodeRateReport(bytes)?.diagnostics).toBe(phase === 3);
       bytes[size - 1] = 9;
       expect(decodeRateReport(bytes)).toBeUndefined();
-      bytes[size - 1] = 0; bytes[size - 2] = 8;
+      bytes[size - 1] = 0; bytes[size - 2] = 12;
       expect(decodeRateReport(bytes)).toBeUndefined();
     }
   });

@@ -241,10 +241,6 @@ const MonacoEditor = ({
             const activeTab = localStorage.getItem(StorageKeys.ACTIVETAB)?.replace(/^"|"$/g, '');
             if (activeTab === tabId) {
                 await EditorMgr.getInstance().saveEditor(tabId, code);
-                EditorMgr.getInstance().SaveToLocalStorage(
-                    EditorMgr.getInstance().getEditorSession(tabId) as EditorSession,
-                    code,
-                );
             }
         }
 
@@ -335,7 +331,7 @@ const MonacoEditor = ({
     
                 editor.current.onDidChangeModelContent(() => {
                     const code = editor.current?.getValue();
-                    if (code) {
+                    if (code !== undefined) {
                         EditorMgr.getInstance().updateEditorSessionChange(tabId, true);
                         EditorMgr.getInstance().SaveToLocalStorage(
                             EditorMgr.getInstance().getEditorSession(tabId) as EditorSession,

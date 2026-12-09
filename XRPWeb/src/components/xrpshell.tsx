@@ -4,6 +4,7 @@ import { useXTerm } from 'react-xtermjs';
 import AppMgr, { EventType, Themes } from '@/managers/appmgr';
 import Connection, { ConnectionState } from '@/connections/connection';
 import TerminalMgr from '@/managers/terminalmgr';
+import { CommandToXRPMgr } from '@/managers/commandstoxrpmgr';
 import { useTranslation } from 'react-i18next';
 import { IDisposable } from '@xterm/xterm';
 
@@ -177,7 +178,7 @@ function XRPShell() {
                     listenerRef.current = instance?.onData((data) => {
                         const activeConn: Connection | null = appMgr.getConnection();
                         if (activeConn) {
-                            if (activeConn.isBusy()) {
+                            if (activeConn.isBusy() || CommandToXRPMgr.isTransferringFile(activeConn)) {
                                 return;
                             }
                             activeConn.writeToDevice(data);

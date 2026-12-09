@@ -381,7 +381,7 @@ abstract class Connection {
     // Providing an offset will skip subsequent lines after the
     // found line set by startReaduntil.
     // Loops forever if never finds line set by startReaduntil()
-    async haltUntilRead(omitOffset: number = 0, waitTime: number = -1): Promise<string[]> {
+    async haltUntilRead(omitOffset: number = 0, waitTime: number = -1, acceptRawEnd = false): Promise<string[]> {
         let waitOmitOffset = 0;
         let numTimes = waitTime;
 
@@ -394,6 +394,7 @@ abstract class Connection {
                     tempLines[i] == this.readUntilStr ||
                     this.readUntilStr == '' ||
                     tempLines[i].indexOf(this.readUntilStr) != -1 ||
+                    (acceptRawEnd && tempLines[i].endsWith('\x04>')) ||
                     tempLines[i] == '>'
                 ) {
                     // Keyboard interrupt
@@ -556,7 +557,7 @@ abstract class Connection {
             this.startReaduntil(customWaitForStr);
             await this.writeToDevice(this.CTRL_CMD_SOFTRESET);
             if (customWaitForStr == '>') await this.waitUntilOK();
-            return await this.haltUntilRead(omitAmount, 300); //added timeout since micropython 1.19 sometimes will not get the soft reset and hang
+            return await this.haltUntilRead(omitAmount, 300, true); // Also stop on a Raw REPL error when the requested marker never prints.
         } else {
             await this.writeToDevice(this.CTRL_CMD_SOFTRESET);
         }

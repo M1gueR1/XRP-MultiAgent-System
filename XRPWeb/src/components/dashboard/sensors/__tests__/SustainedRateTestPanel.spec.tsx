@@ -64,4 +64,19 @@ describe("30 Hz dialog", () => {
     rerender(<SustainedRateTestPanel snapshot={{ ...snapshot, sessions: [snapshot.sessions[0], { ...snapshot.sessions[0], robotId: 2 }] }} fleet={fleet} busy={false} onBusyChange={vi.fn()} />);
     expect(screen.getByRole("button", { name: "30 Hz test" })).toBeDisabled();
   });
+
+  it("requires the wheel and Bluetooth confirmations for the fixed 25 Hz drive test", async () => {
+    vi.mocked(runSustainedRateTest).mockResolvedValue({ status: "complete", requestedHz: 25, runId: 25 } as SustainedRateResult);
+    render(<SustainedRateTestPanel snapshot={snapshot} fleet={fleet} busy={false} onBusyChange={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: "25 Hz drive test" }));
+    const start = screen.getByRole("button", { name: "Start 60-second test" });
+    fireEvent.click(screen.getByRole("checkbox", { name: "15 ms confirmed in Windows" }));
+    expect(start).toBeDisabled();
+    fireEvent.click(screen.getByRole("checkbox", { name: "The drive wheels are lifted clear of the surface" }));
+    fireEvent.click(start);
+    await waitFor(() => expect(runSustainedRateTest).toHaveBeenCalledWith(fleet, expect.objectContaining({
+      driveTest: true, robotId: 1, requestedHz: 25,
+    })));
+    expect(await screen.findByRole("button", { name: "Export drive test JSON" })).toBeEnabled();
+  });
 });

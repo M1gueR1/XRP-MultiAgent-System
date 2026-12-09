@@ -251,15 +251,18 @@ function NavBar({ layoutref }: NavBarProps) {
             });
 
             AppMgr.getInstance().on(EventType.EVENT_OPEN_FILE, async (filePathDataJson: string) => {
+                const app = AppMgr.getInstance();
+                const editorMgr = EditorMgr.getInstance();
+                const robotSessionId = app.getActiveRobotSessionId();
                 const filePathData = JSON.parse(filePathDataJson);
                 const filename = filePathData.xrpPath.split('/').pop();
                 const searchParams: EdSearchParams = {
                     name: filename,
                     path: filePathData.xrpPath,
-                    robotSessionId: AppMgr.getInstance().getActiveRobotSessionId(),
+                    robotSessionId,
                 };
-                if (filename && EditorMgr.getInstance().hasEditorSessionByName(searchParams)) {
-                    EditorMgr.getInstance().SelectEditorTabByName(searchParams);
+                if (filename && editorMgr.hasEditorSessionByName(searchParams)) {
+                    editorMgr.SelectEditorTabByName(searchParams);
                     return;
                 }
                 const fileType = filename?.includes('.blocks') ? FileType.BLOCKLY : FileType.PYTHON;
@@ -270,28 +273,26 @@ function NavBar({ layoutref }: NavBarProps) {
                     gparentId: filePathData.gparentId,
                     name: filename || '',
                     filetype: fileType,
-                    robotSessionId: AppMgr.getInstance().getActiveRobotSessionId(),
+                    robotSessionId,
                 };
-                const tabId = CreateEditorTab(mewFileData, layoutref);
-                setActiveTab(tabId);
                 // Need to access the connection status directly from the manager because the React isConnected state available
                 // isn't available in the thread context
-                const isConnected = AppMgr.getInstance().getConnection()?.isConnected();
+                const isConnected = app.getConnection()?.isConnected();
                 if (authService.isLogin) {
-                    // get the content from Google Drive
+                    const tabId = CreateEditorTab(mewFileData, layoutref);
+                    setActiveTab(tabId);
                     await loadGoogleEditor(mewFileData, fileType, filename);
                 } else if (isConnected) {
-                    await CommandToXRPMgr.getInstance()
-                        .getFileContents(filePathData.xrpPath)
-                        .then((content) => {
-                            loadXRPEditor(
-                                content,
-                                fileType,
-                                filename,
-                                filePathData.xrpPath,
-                                mewFileData.robotSessionId,
-                            );
-                        });
+                    try {
+                        const content = await app.getFileCommands(robotSessionId).getFileContents(mewFileData.path);
+                        // A delayed read must never replace a tab on another XRP or overwrite a draft.
+                        if (app.getActiveRobotSessionId() !== robotSessionId
+                            || editorMgr.hasEditorSessionByName(searchParams)) return;
+                        const tabId = CreateEditorTab({ ...mewFileData, content: decodeXRPFile(content, fileType) }, layoutref);
+                        setActiveTab(tabId);
+                    } catch (error) {
+                        app.emit(EventType.EVENT_ALERT, error instanceof Error ? error.message : String(error));
+                    }
                 }
             });
 
@@ -468,18 +469,15 @@ function NavBar({ layoutref }: NavBarProps) {
         path: string,
         robotSessionId: string | null | undefined = AppMgr.getInstance().getActiveRobotSessionId(),
     ) {
-        // if the file is a block files, extract the blockly JSON out of the comment ##XRPBLOCKS
-        let bytes = content;
-        if (fileType === FileType.BLOCKLY) {
-            const data: string = new TextDecoder().decode(new Uint8Array(bytes));
-            const lines: string[] = data.split('##XRPBLOCKS ');
-            bytes = Array.from(new TextEncoder().encode(lines.slice(-1)[0]));
-        }
-        const text =
-            typeof bytes === 'string' ? bytes : new TextDecoder().decode(new Uint8Array(bytes));
+        const text = decodeXRPFile(content, fileType);
         // set the content in the editor
         const loadContent = { name: filename, path: path, content: text, robotSessionId };
         AppMgr.getInstance().emit(EventType.EVENT_EDITOR_LOAD, JSON.stringify(loadContent));
+    }
+
+    function decodeXRPFile(content: number[] | string, fileType: FileType): string {
+        const text = typeof content === 'string' ? content : new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(Uint8Array.from(content));
+        return fileType === FileType.BLOCKLY ? text.split('##XRPBLOCKS ').slice(-1)[0] : text;
     }
 
     /**
@@ -653,12 +651,16 @@ function NavBar({ layoutref }: NavBarProps) {
                     FileSaver.saveAs(new Blob([fileContent || '']), session.name);
                 });
             } else if (isConnected) {
-                CommandToXRPMgr.getInstance()
+                const app = AppMgr.getInstance();
+                const sessionId = session.robotSessionId ?? app.getActiveRobotSessionId();
+                Promise.resolve().then(() => app.getFileCommands(sessionId)
                     .getFileContents(session.path)
+                )
                     .then((content) => {
-                        const data: string = new TextDecoder().decode(new Uint8Array(content));
-                        const blob = new Blob([data], { type: 'text/plain;charset=utf-8' });
-                        FileSaver.saveAs(blob, session.name);
+                        FileSaver.saveAs(new Blob([Uint8Array.from(content)]), session.name);
+                    })
+                    .catch((error: unknown) => {
+                        app.emit(EventType.EVENT_ALERT, error instanceof Error ? error.message : String(error));
                     });
             }
         } else {
@@ -758,22 +760,30 @@ function NavBar({ layoutref }: NavBarProps) {
                     });
             } else if (isConnected) {
                 // upload the file as new file path and name to XRP
-                AppMgr.getInstance().emit(EventType.EVENT_SHOWPROGRESS, Constants.SHOW_PROGRESS);
+                const app = AppMgr.getInstance();
+                const robotSessionId = session.robotSessionId ?? app.getActiveRobotSessionId();
+                if (!editorMgr.targetsActiveRobot(session)) {
+                    app.emit(EventType.EVENT_ALERT, 'Select the XRP that owns this tab before saving.');
+                    return;
+                }
                 const path = fileData.path + fileData.name;
-                await CommandToXRPMgr.getInstance()
-                    .uploadFile(path, session.content || '', true)
-                    .then(async () => {
-                        AppMgr.getInstance().emit(EventType.EVENT_UPLOAD_DONE, '');
-                        const newFileData: NewFileData = {
-                            parentId: '',
-                            path: fileData.path + fileData.name,
-                            name: fileData.name,
-                            filetype: fileData.filetype,
-                            content: session.content || '',
-                        };
-                        await CommandToXRPMgr.getInstance().getOnBoardFSTree();
-                        RemoveAndSwitchTab(newFileData);
-                    });
+                const content = session.content ?? '';
+                app.emit(EventType.EVENT_SHOWPROGRESS, Constants.SHOW_PROGRESS);
+                try {
+                    await app.getFileCommands(robotSessionId).uploadFile(path, content, true);
+                } catch (error) {
+                    app.emit(EventType.EVENT_UPLOAD_DONE, '');
+                    app.emit(EventType.EVENT_ALERT, error instanceof Error ? error.message : String(error));
+                    return;
+                }
+                app.emit(EventType.EVENT_UPLOAD_DONE, '');
+                if (app.getActiveRobotSessionId() !== robotSessionId) return;
+                const newFileData: NewFileData = {
+                    parentId: '', path, name: fileData.name, filetype: fileData.filetype, content, robotSessionId,
+                };
+                const tabId = CreateEditorTab(newFileData, layoutref);
+                setActiveTab(tabId);
+                await CommandToXRPMgr.getInstance().getOnBoardFSTree();
             }
         }
     }

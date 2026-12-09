@@ -4,7 +4,10 @@ import io
 from pathlib import Path
 from unittest.mock import patch
 
-from XRPExamples.ble_30hz_receiver import RateReceiver, PollBudgetTransport, ReceiveDiagnostics, MeasuredReader, existing_ble_uart
+from XRPExamples.ble_30hz_receiver import (
+    RateReceiver, PollBudgetTransport, ReceiveDiagnostics, MeasuredReader,
+    existing_ble_uart, USB_READ_BYTES, USB_BUFFERED_STDIN, RECEIVER_REVISION,
+)
 from MultiAgentLib.transport import MultiAgentTransport
 from MultiAgentLib.node import MultiAgentNode
 from MultiAgentLib.codec import encode_packet, decode_xpp, decode_message
@@ -91,12 +94,81 @@ class RateReceiverTests(unittest.TestCase):
         with self.assertRaises(KeyboardInterrupt):
             t.read_available()
 
-    def test_buffered_experiment_rejects_usb_before_attaching_stream(self):
+    def test_usb_uses_stdin_without_inspecting_the_ble_terminal(self):
         t = PollBudgetTransport(buffered_ble=True)
         with patch.object(MultiAgentTransport, "attach_existing_stream") as attach:
-            with self.assertRaisesRegex(RuntimeError, "not USB"):
-                t.attach_existing_stream("USB")
-            attach.assert_not_called()
+            t.attach_existing_stream("USB")
+            attach.assert_called_once_with("USB")
+            self.assertEqual(t.reader_mode_id, 3)
+            self.assertIsNone(t._direct_uart)
+
+    def test_usb_buffer_preserves_split_frames_and_bounds_work_with_a_slow_reader(self):
+        clock = [0]
+        diagnostics = ReceiveDiagnostics(lambda: clock[0], lambda a, b: a - b)
+        transport = PollBudgetTransport(diagnostics=diagnostics, buffered_usb=True)
+        stream = bytearray()
+        asked_to_read = []
+
+        class Poller:
+            def ipoll(self, timeout):
+                if stream:
+                    yield (0, 1)
+
+        class Reader:
+            def readinto(self, buffer):
+                if len(buffer) != 1 or not stream:
+                    raise AssertionError("attempted a potentially blocking stdin read")
+                asked_to_read.append(len(buffer))
+                buffer[0] = stream.pop(0)
+                clock[0] += 500
+                return 1
+
+        def attach(name):
+            transport._usb_reader = Reader()
+            transport._usb_poller = Poller()
+
+        with patch.object(MultiAgentTransport, "attach_existing_stream", side_effect=attach):
+            transport.attach_existing_stream("USB")
+        self.assertEqual(transport.reader_mode_id, USB_BUFFERED_STDIN)
+        frame = b"__XRPMA__:" + b"ab" * 32 + b"\n"
+        stream.extend(frame + b"__XRPMA__:cc\n")
+        transport.begin_poll()
+        self.assertIsNone(transport.read_available())
+        self.assertEqual(len(asked_to_read), 12)
+        self.assertGreater(len(stream), 0)
+        packets = []
+        for _ in range(10):
+            transport.begin_poll()
+            for _ in range(4):
+                decoded = transport.read_available()
+                if decoded is not None:
+                    packets.append(decoded)
+        self.assertEqual(packets, [b"\xab" * 32, b"\xcc"])
+        self.assertEqual(diagnostics.values["decodedFrames"], 2)
+        self.assertEqual(diagnostics.values["readCalls"], len(frame) + len(b"__XRPMA__:cc\n"))
+        stream.extend(b"\x03")
+        transport.begin_poll()
+        with self.assertRaises(KeyboardInterrupt):
+            transport.read_available()
+
+    def test_usb_buffer_caps_bytes_even_when_stdin_remains_ready(self):
+        transport = PollBudgetTransport(buffered_usb=True)
+        stream = io.BytesIO(b"a" * (USB_READ_BYTES + 10))
+
+        class Poller:
+            def poll(self, timeout):
+                return [(0, 1)]
+
+        def attach(name):
+            transport._usb_reader = stream
+            transport._usb_poller = Poller()
+
+        with patch.object(MultiAgentTransport, "attach_existing_stream", side_effect=attach):
+            transport.attach_existing_stream("USB")
+        transport.begin_poll()
+        for _ in range(4):
+            self.assertIsNone(transport.read_available())
+        self.assertEqual(stream.tell(), USB_READ_BYTES)
 
     def test_buffered_frames_arriving_together_remain_ordered_across_polls(self):
         t, d = self.buffered_transport(b"__XRPMA__:aa\n__XRPMA__:bb\n__XRPMA__:cc\n")
@@ -141,7 +213,7 @@ class RateReceiverTests(unittest.TestCase):
         self.assertTrue(any(decode_message(decode_xpp(data)[1]).kind == KIND_HEARTBEAT for data in writes))
         final = decode_message(decode_xpp(writes[-1])[1]).payload
         self.assertEqual(len(final), 89)
-        self.assertEqual(final[-2:], b"\x07\x01")
+        self.assertEqual(final[-2:], bytes((RECEIVER_REVISION, 1)))
         frozen = final
         self.now += 1001
         receiver.poll()

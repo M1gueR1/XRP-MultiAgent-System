@@ -2,7 +2,7 @@ import type { RobotFleetManager } from "../fleet/RobotFleetManager";
 import { MessageExpiredBeforeSendError } from "../fleet/writeScheduler";
 import type { PingWriteDiagnostics } from "../fleet/types";
 import { LAPTOP_COORDINATOR_ID, MULTI_AGENT_PROTOCOL_VERSION, MultiAgentMessageKind } from "../protocol/constants";
-import { decodeRateReport, rateCommand, RATE_TEST_HZ, RATE_TEST_RATES, RATE_TEST_TOPIC, RateTestOp, type RateReceiverReport } from "./rateTestProtocol";
+import { decodeRateReport, driveTestEffort, timedMotionEffort, DRIVE_RATE_HZ, DRIVE_RATE_TEST_TOPIC, DRIVE_RATE_WATCHDOG_MS, DUAL_MOTION_RATE_TEST_TOPIC, DUAL_MOTION_SECONDS, MOTION_ACTIVE_SECONDS, MOTION_RECEIVER_REVISION, rateCommand, RATE_TEST_HZ, RATE_TEST_RATES, RATE_TEST_TOPIC, SIMULATED_DRIVE_RATE_TEST_TOPIC, RateTestOp, type RateReceiverReport } from "./rateTestProtocol";
 
 export interface RateSample {
   sequence: number;
@@ -12,11 +12,15 @@ export interface RateSample {
   status: "writing" | "written" | "expired-before-send" | "backpressure" | "receiver-backpressure" | "timer-missed" | "error";
   error?: string;
   diagnostics?: PingWriteDiagnostics;
+  effortPermille?: number;
 }
 
 export interface SustainedRateResult {
   version: 2;
-  kind: "physical-single-xrp-synthetic-load" | "physical-cohort-xrp-synthetic-load";
+  kind: "physical-single-xrp-synthetic-load" | "physical-cohort-xrp-synthetic-load" | "physical-single-xrp-drive-load"
+    | "physical-cohort-xrp-drive-load" | "physical-cohort-xrp-simulated-drive-load" | "physical-cohort-xrp-motion";
+  driveRole?: "motors" | "simulation";
+  driveWatchdogMs?: number;
   cohortSessionIds?: string[];
   runId: number;
   robotId: number;
@@ -42,7 +46,7 @@ export interface SustainedRateResult {
   uartWithoutResponse: boolean;
   requestedUartChunkSizeBytes: 20 | null;
   automaticPings: "paused";
-  intervalVerification: "operator-confirmed-15ms-not-read-by-browser";
+  intervalVerification: "operator-confirmed-15ms-not-read-by-browser" | "not-applicable-usb" | "not-confirmed";
   applicationBytes: 12;
   sampleTtlMs: 150;
   maximumUnreportedSamples: 60;
@@ -53,6 +57,8 @@ export interface SustainedRateResult {
   summary?: {
     scheduled: number; written: number; expiredBeforeSend: number; skippedBackpressure: number; skippedReceiverBackpressure: number; skippedTimer: number; writeErrors: number;
     missingAtReceiver: number | null; receiverHzOverScheduledWindow: number | null;
+    appliedHzOverScheduledWindow?: number | null;
+    appliedHzOverMovementStages?: number | null;
   };
 }
 
@@ -63,6 +69,10 @@ export interface SustainedRateOptions {
   intervalConfirmed: boolean;
   durationSeconds?: number;
   requestedHz?: number;
+  driveTest?: boolean;
+  simulateDrive?: boolean;
+  motionTransport?: "usb" | "bluetooth";
+  usbSynthetic?: boolean;
   /** Internal shared arming barrier for the two-robot runner. */
   cohort?: { sessionIds: string[]; synchronize: () => Promise<number> };
   onProgress: (phase: "arming" | "sending" | "draining" | "finishing", fraction: number, receiver?: RateReceiverReport) => void;
@@ -73,10 +83,20 @@ const sleep = () => new Promise<void>((resolve) => setTimeout(resolve, 5));
 
 export async function runSustainedRateTest(fleet: RobotFleetManager, options: SustainedRateOptions): Promise<SustainedRateResult> {
   const duration = options.durationSeconds ?? 60;
-  const hz = options.requestedHz ?? RATE_TEST_HZ;
+  const simulate = options.simulateDrive === true;
+  const motion = options.motionTransport !== undefined;
+  const usbSynthetic = options.usbSynthetic === true;
+  const usb = options.motionTransport === "usb" || usbSynthetic;
+  const drive = options.driveTest === true || simulate || motion;
+  const topic = motion ? DUAL_MOTION_RATE_TEST_TOPIC : simulate ? SIMULATED_DRIVE_RATE_TEST_TOPIC : drive ? DRIVE_RATE_TEST_TOPIC : RATE_TEST_TOPIC;
+  const hz = options.requestedHz ?? (drive ? DRIVE_RATE_HZ : RATE_TEST_HZ);
+  if (drive && hz !== DRIVE_RATE_HZ) throw new Error("Drive tests require 25 Hz.");
+  if (simulate && (!options.cohort || options.driveTest)) throw new Error("Simulated drive is only available for the motorless XRP in a two-XRP test.");
+  if (motion && (!options.cohort || simulate || duration !== DUAL_MOTION_SECONDS)) throw new Error(`The movement sequence requires a ${DUAL_MOTION_SECONDS}-second two-XRP test.`);
+  if (usbSynthetic && (drive || !options.cohort)) throw new Error("The USB reception benchmark requires two XRP sessions in synthetic mode.");
   if (!RATE_TEST_RATES.some((rate) => rate === hz)) throw new RangeError("Rate must be 5, 10, 25 or 30 Hz.");
   if (!Number.isInteger(duration) || duration < 1 || duration > 60) throw new RangeError("Duration must be 1 to 60 seconds.");
-  if (!options.intervalConfirmed) throw new Error("Confirm the observed 15 ms Windows interval first.");
+  if (!usb && !motion && !options.intervalConfirmed) throw new Error("Confirm the observed 15 ms Windows interval first.");
   const robots = fleet.getReadySessions();
   const expected = options.cohort?.sessionIds;
   if (expected ? expected.length !== 2 || new Set(expected).size !== 2 || robots.length !== 2 || robots.some((r) => !expected.includes(r.sessionId))
@@ -84,21 +104,34 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
   const robot = robots.find((r) => r.robotId === options.robotId);
   if (!robot) throw new Error("Selected XRP is not ready.");
   const transport = robot.transport;
+  const channel = transport.runtimeChannel;
   const readyCount = expected?.length ?? 1;
-  if (transport.runtimeChannel !== "ble-uart" && transport.runtimeChannel !== "ble-data") throw new Error("A Bluetooth XRP is required; USB is power only.");
+  if (channel !== "usb" && channel !== "ble-uart" && channel !== "ble-data") {
+    throw new Error("The XRP transport is unavailable.");
+  }
+  if (usb !== (channel === "usb")) {
+    throw new Error(`Connect the XRP by ${usb ? "USB data" : "Bluetooth"} for this test.`);
+  }
   if (options.uartWithoutResponse && (!transport.supportsRuntimeUartWithoutResponse || !transport.useRuntimeUartWithoutResponse || transport.runtimeChannel !== "ble-uart")) {
     throw new Error("UART without-response writes are not available on this XRP.");
   }
   if (activeSessions.has(robot.sessionId)) throw new Error("A rate test is already running on this session.");
   const runId = crypto.getRandomValues(new Uint32Array(1))[0];
   const result: SustainedRateResult = {
-    version: 2, kind: options.cohort ? "physical-cohort-xrp-synthetic-load" : "physical-single-xrp-synthetic-load", cohortSessionIds: expected, runId, robotId: options.robotId,
+    version: 2, kind: motion ? "physical-cohort-xrp-motion" : simulate ? "physical-cohort-xrp-simulated-drive-load"
+      : drive ? (expected ? "physical-cohort-xrp-drive-load" : "physical-single-xrp-drive-load")
+      : expected ? "physical-cohort-xrp-synthetic-load" : "physical-single-xrp-synthetic-load",
+    ...(drive ? { driveRole: simulate ? "simulation" : "motors" } : {}),
+    ...(drive && !simulate ? { driveWatchdogMs: DRIVE_RATE_WATCHDOG_MS } : {}),
+    cohortSessionIds: expected, runId, robotId: options.robotId,
     robotName: robot.alias, hardwareIdentity: robot.hardwareIdentity, sessionId: robot.sessionId,
     startedAt: new Date().toISOString(), finalReportTimeoutMs: 20000,
     status: "running", requestedHz: hz, durationSeconds: duration,
-    transport: transport.runtimeChannel, uartWithoutResponse: options.uartWithoutResponse,
+    transport: channel, uartWithoutResponse: options.uartWithoutResponse,
     requestedUartChunkSizeBytes: options.uartWithoutResponse ? 20 : null,
-    automaticPings: "paused", intervalVerification: "operator-confirmed-15ms-not-read-by-browser", applicationBytes: 12, sampleTtlMs: 150,
+    automaticPings: "paused",
+    intervalVerification: usb ? "not-applicable-usb" : options.intervalConfirmed ? "operator-confirmed-15ms-not-read-by-browser" : "not-confirmed",
+    applicationBytes: 12, sampleTtlMs: 150,
     maximumUnreportedSamples: 60, peakUnreportedSamples: 0,
     samples: [], receiverSnapshots: [],
   };
@@ -123,24 +156,25 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
       expectedSessionId: result.sessionId, state: selected?.state, transportConnected: transport.isConnected(),
       lastHeartbeatAgeMs: heartbeat ? Math.max(0, Date.now() - heartbeat) : undefined,
     };
-    throw new Error(`${reason} Phase: ${phase}; state: ${selected?.state ?? "unavailable"}; Bluetooth connected: ${transport.isConnected()}. Export this test JSON.`);
+    throw new Error(`${reason} Phase: ${phase}; state: ${selected?.state ?? "unavailable"}; ${usb ? "USB" : "Bluetooth"} connected: ${transport.isConnected()}. Export this test JSON.`);
   };
   const current = (allowNotReady = false) => {
     if (options.signal.aborted) throw new Error("Test cancelled.");
     if (typeof document !== "undefined" && document.visibilityState === "hidden") throw new Error("Browser tab was hidden. The timed test is incomplete.");
     const ready = fleet.getReadySessions();
-    if (!sameLink()) sessionFailure("Bluetooth link disconnected or the selected session was replaced.");
+    if (!sameLink()) sessionFailure(`${usb ? "USB" : "Bluetooth"} link disconnected or the selected session was replaced.`);
     if (ready.some((entry) => expected ? !expected.includes(entry.sessionId) : entry.sessionId !== result.sessionId || entry.robotId !== options.robotId)) sessionFailure("Another ready XRP appeared.");
-    if (!allowNotReady && (ready.length !== readyCount || !ready.some((r) => r.sessionId === result.sessionId))) sessionFailure("XRP runtime is no longer ready; this is not necessarily a Bluetooth disconnect.");
+    if (!allowNotReady && (ready.length !== readyCount || !ready.some((r) => r.sessionId === result.sessionId))) sessionFailure("XRP runtime is no longer ready.");
     if (writeFailure) throw new Error(writeFailure);
     if (receiverProblem) throw new Error(receiverProblem);
   };
+  const effortForSlot = (slot: number) => motion ? timedMotionEffort(slot) : driveTestEffort(slot, duration * hz);
   const write = (op: number, value = 0, diagnostics?: PingWriteDiagnostics) => {
     const promise = robot.send({
       protocolVersion: MULTI_AGENT_PROTOCOL_VERSION, messageKind: MultiAgentMessageKind.DATA,
       flags: 0, sourceRobotId: LAPTOP_COORDINATOR_ID, targetRobotId: options.robotId,
-      sequence: robot.nextSequence(), topicId: RATE_TEST_TOPIC, ttlMilliseconds: op === RateTestOp.SAMPLE ? result.sampleTtlMs : 3000,
-      applicationPayload: rateCommand(op, runId, value, hz),
+      sequence: robot.nextSequence(), topicId: topic, ttlMilliseconds: op === RateTestOp.SAMPLE ? result.sampleTtlMs : 3000,
+      applicationPayload: rateCommand(op, runId, value, hz, drive && op === RateTestOp.SAMPLE ? effortForSlot(value) : 0),
     }, diagnostics);
     inFlight++;
     return promise.finally(() => { inFlight--; });
@@ -162,7 +196,7 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
   const control = async (op: number, value = 0) => {
     let done = false, error: unknown;
     void send(op, value).then(() => { done = true; }, (reason: unknown) => { error = reason; done = true; });
-    await waitFor(() => done, 5000, "Bluetooth control write did not finish within 5 seconds.");
+    await waitFor(() => done, 5000, "The XRP control write did not finish within 5 seconds.");
     if (error) throw error;
   };
   activeSessions.add(robot.sessionId);
@@ -170,7 +204,7 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
     current();
     resume = fleet.pauseAutomaticPings(options.robotId);
     if (options.uartWithoutResponse) restore = transport.useRuntimeUartWithoutResponse!(20);
-    unsubscribe = fleet.onTopic(RATE_TEST_TOPIC, (message) => {
+    unsubscribe = fleet.onTopic(topic, (message) => {
       if (message.sourceRobotId !== options.robotId || message.targetRobotId !== LAPTOP_COORDINATOR_ID) return;
       const data = message.applicationPayload;
       if (data.length === 6 && data[0] === 1 && data[1] === RateTestOp.BUSY
@@ -178,10 +212,16 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
         receiverProblem = "Receiver is still measuring a previous run. Wait for it to finish, or stop and rerun ble_30hz_receiver.py before restarting the Windows helper.";
         return;
       }
-      const report = decodeRateReport(message.applicationPayload);
+      const report = decodeRateReport(message.applicationPayload, drive, motion);
       if (!report || report.runId !== runId || report.received > duration * hz) return;
       if (result.receiver?.phase === "final" || (result.receiver && report.received < result.receiver.received)) return;
       result.receiver = report;
+      if (report.drive?.stopReason === "motor-error" || report.drive?.stopReason === "command-timeout") {
+        receiverProblem = report.drive.stopReason === "motor-error" ? "The XRP reported a motor error."
+          : "The XRP stopped after a gap in motor commands.";
+      } else if (drive && report.phase === "final" && report.received === 0) {
+        receiverProblem = "The drive receiver closed before any commands arrived.";
+      }
       if (report.lastSequence !== null) {
         // A progress frontier, not an ACK for every older packet. Loss is still
         // measured from the final unique count, never inferred from this watermark.
@@ -196,7 +236,13 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
     startAttempted = true;
     await control(RateTestOp.START, duration);
     phase = "arming-receiver";
-    await waitFor(() => result.receiver?.phase === "armed", 8000, "Receiver did not confirm START. It may be busy, stopped, or not receiving the test topic; RATE_TEST_READY alone is not the START confirmation.");
+    await waitFor(() => result.receiver?.phase === "armed", 8000, motion
+      ? `The XRP did not arm. Run receiver revision ${MOTION_RECEIVER_REVISION} with ENABLE_DUAL_MOTION_TEST = True and wait for DUAL_MOTION_READY.`
+      : simulate
+      ? "Simulation receiver did not confirm START. Run ble_30hz_receiver.py in SIMULATION mode."
+      : drive
+      ? "Drive receiver did not confirm START. Run ble_30hz_receiver.py with ENABLE_DRIVE_TEST = True."
+      : "Receiver did not confirm START. It may be busy, stopped, or not receiving the test topic; RATE_TEST_READY alone is not the START confirmation.");
     phase = "arming-runtime";
     await waitFor(() => fleet.getReadySessions().length === readyCount, 8000, "XRP runtime stopped being ready during setup.");
     let sharedStart: number | undefined;
@@ -228,6 +274,7 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
       const status: RateSample["status"] = pending ? "backpressure"
         : unreportedSamples.size >= result.maximumUnreportedSamples ? "receiver-backpressure" : "writing";
       const sample: RateSample = { sequence: slot, scheduledMs: slot * period, status };
+      if (drive) sample.effortPermille = effortForSlot(slot);
       result.samples.push(sample);
       slot++;
       if (status === "writing") {
@@ -235,7 +282,7 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
         unreportedSamples.add(sample.sequence);
         result.peakUnreportedSamples = Math.max(result.peakUnreportedSamples, unreportedSamples.size);
         sample.attemptedMs = elapsed;
-        sample.diagnostics = { channel: transport.runtimeChannel };
+        sample.diagnostics = { channel };
         void send(RateTestOp.SAMPLE, sample.sequence, sample.diagnostics).then(() => {
           sample.finishedMs = performance.now() - start;
           sample.status = "written";
@@ -266,7 +313,7 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
     await waitFor(() => performance.now() - drainStarted >= 2000, 3000, "Drain timer did not finish.");
     phase = "finishing";
     options.onProgress("finishing", 1, result.receiver);
-    await control(RateTestOp.STOP);
+    if (!drive || result.receiver?.phase !== "final") await control(RateTestOp.STOP);
     // STOP shares the UART queue with samples. Wait beyond the receiver's
     // duration + 15 s auto-finalization, without extending the measurement window.
     await waitFor(() => result.receiver?.phase === "final", result.finalReportTimeoutMs, "Receiver did not return its final counters within the bounded closing window.");
@@ -305,6 +352,10 @@ export async function runSustainedRateTest(fleet: RobotFleetManager, options: Su
       skippedReceiverBackpressure: count("receiver-backpressure"), skippedTimer: count("timer-missed"),
       writeErrors: count("error"), missingAtReceiver: result.status === "complete" && result.receiver ? Math.max(0, written - result.receiver.received) : null,
       receiverHzOverScheduledWindow: result.status === "complete" && result.receiver ? result.receiver.withinWindow / duration : null,
+      ...(drive ? { appliedHzOverScheduledWindow: result.status === "complete" && result.receiver?.drive
+        ? result.receiver.drive.appliedWithinWindow / duration : null } : {}),
+      ...(motion ? { appliedHzOverMovementStages: result.status === "complete" && result.receiver?.motion
+        ? (result.receiver.motion.appliedForward + result.receiver.motion.appliedReverse) / MOTION_ACTIVE_SECONDS : null } : {}),
     };
   }
   // Late OS completions must not mutate an already-exportable partial report.
