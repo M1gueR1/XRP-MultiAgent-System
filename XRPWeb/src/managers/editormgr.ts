@@ -348,7 +348,7 @@ export default class EditorMgr {
         const session = this.editorSessions.get(id);
         if (session) {
             if (session.multiRobotSessionIds?.length) {
-                this.SaveToLocalStorage(session, code);
+                session.content = code;
                 AppMgr.getInstance().emit(
                     EventType.EVENT_MULTI_ROBOT_SAVE_REQUEST,
                     JSON.stringify({ editorId: id, code }),
@@ -380,27 +380,13 @@ export default class EditorMgr {
                     AppMgr.getInstance().emit(EventType.EVENT_ALERT, error instanceof Error ? error.message : String(error));
                     return;
                 }
-                session.isModified = true;
-                this.SaveToLocalStorage(session, code);
+                // save the session to XRP
                 AppMgr.getInstance().emit(EventType.EVENT_SHOWPROGRESS, Constants.SHOW_PROGRESS);
-                try {
-                    const app = AppMgr.getInstance();
-                    await app.getFileCommands(session.robotSessionId ?? app.getActiveRobotSessionId())
-                        .uploadFile(session.path, code, true);
-                    if (session.content === code) {
-                        session.isModified = false;
-                        this.SaveToLocalStorage(session, code);
-                    }
+                await CommandToXRPMgr.getInstance().uploadFile(session.path, code, true).then(() =>{
+                    session.isModified = false;
                     AppMgr.getInstance().emit(EventType.EVENT_UPLOAD_DONE, '');
-                    if (this.targetsActiveRobot(session)) this.SelectEditorTab(id);
-                } catch (error) {
-                    session.isModified = true;
-                    this.SaveToLocalStorage(session, session.content ?? code);
-                    const app = AppMgr.getInstance();
-                    app.emit(EventType.EVENT_UPLOAD_DONE, '');
-                    app.emit(EventType.EVENT_ALERT, error instanceof Error ? error.message : String(error));
-                    return;
-                }
+                    this.SelectEditorTab(id);
+                });
             }
             
             if (AppMgr.getInstance().authService.isLogin) {
@@ -411,10 +397,7 @@ export default class EditorMgr {
 
                     AppMgr.getInstance().emit(EventType.EVENT_SHOWPROGRESS, Constants.SHOW_PROGRESS);
                     await AppMgr.getInstance().driveService.upsertFileToGoogleDrive(blob, filename ?? '', mineType, session.gpath).then(() => {
-                        if (!isConnected || session.content === code) {
-                            session.isModified = false;
-                            this.SaveToLocalStorage(session, code);
-                        }
+                        session.isModified = false;
                         AppMgr.getInstance().emit(EventType.EVENT_PROGRESS, '100');
                         AppMgr.getInstance().emit(EventType.EVENT_UPLOAD_DONE, '');
                         this.SelectEditorTab(id);
@@ -542,8 +525,6 @@ export default class EditorMgr {
         }
 
         const isLogin = AppMgr.getInstance().authService.isLogin;
-        const app = AppMgr.getInstance();
-        const sessionId = app.getActiveRobotSessionId();
 
         // Get all unsaved editor sessions
         const unsavedSessions: Array<{ id: string; session: EditorSession }> = [];
@@ -561,7 +542,6 @@ export default class EditorMgr {
         AppMgr.getInstance().emit(EventType.EVENT_SHOWPROGRESS, Constants.SHOW_PROGRESS);
         
         try {
-            const commands = app.getFileCommands(sessionId);
             const failedFiles: string[] = [];
             
             // Save each editor sequentially
@@ -576,7 +556,7 @@ export default class EditorMgr {
                     // Get the current content for this editor
                     const content = session.content
                     
-                    if (content !== undefined) {
+                    if (content) {
                         if (isLogin && session.gpath) {
                             // If Google user login, save to Google drive
                             const mineType = session.type === EditorType.PYTHON ? 'text/x-python' : 'application/json';
@@ -585,19 +565,19 @@ export default class EditorMgr {
                         }
 
                         // Save the editor
-                        await commands.uploadFile(session.path, content, true);
+                        await CommandToXRPMgr.getInstance().uploadFile(session.path, content, true);
                         
-                        if (session.content === content) {
-                            session.isModified = false;
-                            this.SaveToLocalStorage(session, content);
-                        }
+                        // Update session as saved
+                        session.isModified = false;
+                        
+                        // Save to localStorage
+                        this.SaveToLocalStorage(session, content);
                         
                     }
 
                     // If Google user login, also save to Google drive
 
                 } catch (error) {
-                    failedFiles.push(fileName);
                     console.error(`Error saving editor ${id} (${fileName}):`, error);
                 }
             }
@@ -606,7 +586,7 @@ export default class EditorMgr {
                 console.warn(`Failed to save ${failedFiles.length} file(s): ${failedFiles.join(', ')}`);
             }
             
-            if (app.getActiveRobotSessionId() === sessionId) {
+            if (unsavedSessions.length > 0) {
                 this.SelectEditorTab(activeTab);
             }
 
@@ -615,9 +595,6 @@ export default class EditorMgr {
             
             // Close progress dialog
             AppMgr.getInstance().emit(EventType.EVENT_UPLOAD_DONE, '');
-            if (failedFiles.length > 0) {
-                AppMgr.getInstance().emit(EventType.EVENT_ALERT, `Could not save: ${failedFiles.join(', ')}. Your drafts are still in the editor.`);
-            }
         } catch (error) {
             console.error('Error saving unsaved editors:', error);
             // Close progress dialog even on error

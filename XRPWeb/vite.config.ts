@@ -5,6 +5,7 @@ import { visualizer } from "rollup-plugin-visualizer";
 import { viteStaticCopy } from 'vite-plugin-static-copy'
 import { fileURLToPath, URL } from 'url';
 import { resolve } from 'path';
+import { realpathSync } from 'node:fs';
 import flowbiteReact from "flowbite-react/plugin/vite";
 
 // https://vite.dev/config/
@@ -67,6 +68,7 @@ export default defineConfig(({ mode }) => {
             },
         },
         server: {
+            fs: { allow: [__dirname, realpathSync(resolve(__dirname, 'node_modules'))] },
             port: 3000,
             proxy: {
                 '/api': env.GOOGLE_CHATAPI_PROXY_TARGET

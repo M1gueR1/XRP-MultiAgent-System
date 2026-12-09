@@ -172,7 +172,6 @@ export class BluetoothConnection extends Connection {
                 const data = this.bleData;
                 this.bleData = null;
                 resolve(data);
-                return;
             }
             const timeoutId = setTimeout(() => {
                 this.bleDataResolveFunc = null; // Clear reference
@@ -197,7 +196,6 @@ export class BluetoothConnection extends Connection {
                 const data = this.ble2Data;
                 this.ble2Data = null;
                 resolve(data);
-                return;
             }
             const timeoutId = setTimeout(() => {
                 this.ble2DataResolveFunc = null; // Clear reference

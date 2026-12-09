@@ -1,24 +1,6 @@
 import type Connection from '@/connections/connection';
 import { CommandToXRPMgr } from '@/managers/commandstoxrpmgr';
 import { describe, expect, it, vi } from 'vitest';
-import { webcrypto } from 'node:crypto';
-import { encodeHex, fileDigest } from '@/managers/fileTransferProtocol';
-
-function fileConnection() {
-    let tag = '';
-    return {
-        XRP_SEND_BLOCK_SIZE: 8,
-        isConnected: () => true,
-        writeUtilityCmdRaw: vi.fn(async (script: string) => {
-            tag = script.match(/XRPFILE_[0-9a-f]{16}/)?.[0] ?? '';
-            return ['OK' + tag + '_READY'];
-        }),
-        startReaduntil: vi.fn(),
-        writeToDevice: vi.fn(async (_data: Uint8Array) => {}),
-        haltUntilRead: vi.fn(async () => [tag + '_SAVED']),
-        getToNormal: vi.fn(async () => undefined),
-    };
-}
 
 function deferred<T>() {
     let resolve!: (value: T) => void;
@@ -209,74 +191,21 @@ describe('CommandToXRPMgr session isolation', () => {
     });
 
     it('does not enter Raw REPL just to build a root directory', async () => {
-        const connection = fileConnection();
+        const connection = {
+            XRP_SEND_BLOCK_SIZE: 250,
+            writeUtilityCmdRaw: vi.fn(async () => ['started']),
+            writeToDevice: vi.fn(async () => undefined),
+            getToNormal: vi.fn(async () => undefined),
+        } as unknown as Connection;
         const commands = new CommandToXRPMgr(false);
-        commands.setConnection(connection as unknown as Connection);
+        commands.setConnection(connection);
         const buildPath = vi.spyOn(commands, 'buildPath');
-        vi.stubGlobal('crypto', webcrypto);
-        try {
-            await commands.uploadFile('/sender.py', 'print("hello")');
-        } finally { vi.unstubAllGlobals(); }
+
+        await commands.uploadFile('/sender.py', 'print("hello")');
 
         expect(buildPath).not.toHaveBeenCalled();
         expect(connection.writeUtilityCmdRaw).toHaveBeenCalledOnce();
         expect(commands.BUSY).toBe(false);
-    });
-
-    it('keeps upload chunks and REPL cleanup on the original XRP if the active connection changes', async () => {
-        const first = fileConnection(), second = fileConnection();
-        const switched = new CommandToXRPMgr(false), sameXrp = new CommandToXRPMgr(false);
-        switched.setConnection(first as unknown as Connection);
-        sameXrp.setConnection(first as unknown as Connection);
-        const bytes = new TextEncoder().encode('# ñ\r\nimport time\nprint("🌎")');
-        first.writeToDevice.mockImplementationOnce(async () => {
-            switched.setConnection(second as unknown as Connection);
-            await expect(sameXrp.getFileContents('/demo.py')).rejects.toThrow('busy');
-        });
-        vi.stubGlobal('crypto', webcrypto);
-        try {
-            await switched.uploadFile('/demo.py', bytes);
-            const wire = first.writeToDevice.mock.calls.map(([part]) => new TextDecoder().decode(part)).join('');
-            expect(wire).toBe(encodeHex(bytes) + '\n');
-            expect(first.getToNormal).toHaveBeenCalledOnce();
-            expect(second.writeToDevice).not.toHaveBeenCalled();
-            expect(second.getToNormal).not.toHaveBeenCalled();
-            expect(sameXrp.BUSY).toBe(false);
-        } finally { vi.unstubAllGlobals(); }
-    });
-
-    it('rejects an unconfirmed save and releases the transfer lock', async () => {
-        const connection = fileConnection();
-        connection.haltUntilRead.mockResolvedValue(['Upload verification failed']);
-        const commands = new CommandToXRPMgr(false);
-        commands.setConnection(connection as unknown as Connection);
-        vi.stubGlobal('crypto', webcrypto);
-        try {
-            await expect(commands.uploadFile('/demo.py', '')).rejects.toThrow('did not confirm');
-            expect(connection.writeToDevice.mock.calls.map(([data]) => Array.from(data))).toEqual([[10]]);
-            expect(commands.BUSY).toBe(false);
-        } finally { vi.unstubAllGlobals(); }
-    });
-
-    it('preserves exact newlines and multibyte characters and rejects a missing middle record', async () => {
-        const connection = fileConnection();
-        const commands = new CommandToXRPMgr(false);
-        commands.setConnection(connection as unknown as Connection);
-        const bytes = new TextEncoder().encode('# ñ\r\nimport time\n\nprint("🌎")');
-        vi.stubGlobal('crypto', webcrypto);
-        try {
-            const digest = await fileDigest(bytes);
-            connection.writeUtilityCmdRaw.mockImplementation(async (script) => {
-                const tag = script.match(/XRPFILE_[0-9a-f]{16}/)?.[0];
-                return [`OK${tag}:0:${encodeHex(bytes.subarray(0, 3))}`, `${tag}:3:${encodeHex(bytes.subarray(3, 7))}`,
-                    `${tag}:7:${encodeHex(bytes.subarray(7))}`, `${tag}_END:${bytes.length}:${digest}`, '\x04\x04>'];
-            });
-            await expect(commands.getFileContents('/demo.py')).resolves.toEqual(Array.from(bytes));
-            const read = connection.writeUtilityCmdRaw.getMockImplementation()!;
-            connection.writeUtilityCmdRaw.mockImplementation(async (script) => (await read(script)).filter((_line, index) => index !== 1));
-            await expect(commands.getFileContents('/demo.py')).rejects.toThrow('missing');
-            expect(commands.BUSY).toBe(false);
-        } finally { vi.unstubAllGlobals(); }
     });
 
     it('does not verify an unchanged main.py twice', async () => {

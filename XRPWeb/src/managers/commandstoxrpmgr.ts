@@ -10,8 +10,6 @@ import Connection from '@/connections/connection';
 import { FolderItem, Versions } from '@/utils/types';
 import AppMgr, { EventType } from '@/managers/appmgr';
 import logger from '@/utils/logger';
-import { decodeFileResponse, encodeHex, fileDigest, pythonPath, pythonTransferImports, readFileScript,
-    responseHasMarker, transferTag, writeFileScript } from './fileTransferProtocol';
 
 declare global {
     interface Window {
@@ -37,20 +35,7 @@ export class CommandToXRPMgr {
     private PROCESSOR: number | undefined = undefined;
     private lastRun: string | undefined = undefined;
 
-    private busy = false;
-    private static readonly fileTransfers = new WeakSet<Connection>();
-
-    public static isTransferringFile(connection: Connection): boolean {
-        return this.fileTransfers.has(connection);
-    }
-
-    public get BUSY(): boolean {
-        return this.busy || (this.connection !== null && CommandToXRPMgr.isTransferringFile(this.connection));
-    }
-
-    public set BUSY(value: boolean) {
-        this.busy = value;
-    }
+    public BUSY: boolean = false;
 
     // Set true so most terminal output gets passed to javascript terminal
     private DEBUG_CONSOLE_ON: boolean = true;
@@ -748,92 +733,148 @@ export class CommandToXRPMgr {
     }
 
 
-    private async withFileTransfer<T>(connection: Connection, transfer: () => Promise<T>): Promise<T> {
-        if (this.BUSY || CommandToXRPMgr.isTransferringFile(connection)) {
-            throw new Error('The XRP is busy. Wait for the current operation to finish.');
+    async uploadFile(filePath: string, fileContents: string | Uint8Array, usePercent: boolean = false) {
+        if (this.BUSY == true) {
+            return true;
         }
+
+        this.connection?.assertFileUploadSafe?.(filePath, fileContents);
+        const pathToFile = filePath.substring(0, filePath.lastIndexOf('/'));
+        await this.ensureDirectory(pathToFile);
+
         this.BUSY = true;
-        CommandToXRPMgr.fileTransfers.add(connection);
-        let completed = false;
         try {
-            const result = await transfer();
-            completed = true;
-            return result;
-        } finally {
-            try {
-                if (connection.isConnected()) await connection.getToNormal(3);
-            } catch (error) {
-                if (completed) throw error;
-                this.cmdLogger.debug('Could not restore the XRP prompt after a failed file transfer.');
-            } finally {
-                CommandToXRPMgr.fileTransfers.delete(connection);
-                this.BUSY = false;
-            }
+        if (usePercent)
+            AppMgr.getInstance().emit(EventType.EVENT_PROGRESS, '0');
+
+        // Encode text as UTF-8 so comments and strings with accents, ñ, or
+        // other Unicode characters remain valid when MicroPython reads them.
+        const bytes: Uint8Array = typeof fileContents === "string"
+            ? new TextEncoder().encode(fileContents)
+            : fileContents;
+
+        //[TODO] - This should be just the length of what is available. Not just 2MB
+        if ( this.PROCESSOR == 2040 && bytes.length >= 2000000) {
+            alert("This file is at least 2MB, too large, not uploading");
+            return;
         }
-    }
 
-    private async createDirectoryOn(connection: Connection, path: string): Promise<void> {
-        if (this.connection === connection && this.preparedDirectories.has(path)) return;
-        const tag = transferTag() + '_DIR';
-        const script = pythonTransferImports + [
-            'import os',
-            `path = ${pythonPath(path)}`,
-            'parent = "/" if path.startswith("/") else ""',
-            'for part in path.split("/"):',
-            '    if not part:',
-            '        continue',
-            '    parent = parent + part',
-            '    try:',
-            '        os.mkdir(parent)',
-            '    except OSError:',
-            '        if not (os.stat(parent)[0] & 0x4000):',
-            '            raise',
-            '    parent += "/"',
-            `print('${tag}')`,
-        ].join('\n') + '\n';
-        const response = await connection.writeUtilityCmdRaw(script, true, 1);
-        if (!responseHasMarker(response, tag)) throw new Error(`The XRP could not prepare folder ${path}.`);
-        if (this.connection === connection) this.preparedDirectories.add(path);
-    }
 
-    async uploadFile(filePath: string, fileContents: string | Uint8Array, usePercent: boolean = false): Promise<void> {
-        const connection = this.connection;
-        if (!connection?.isConnected()) throw new Error('No XRP is connected.');
-        if (this.BUSY) throw new Error('The XRP is busy. Wait for the current operation to finish.');
-        connection.assertFileUploadSafe?.(filePath, fileContents);
-        const bytes = typeof fileContents === 'string' ? new TextEncoder().encode(fileContents) : Uint8Array.from(fileContents);
-        if (this.PROCESSOR === 2040 && bytes.length >= 2000000) throw new Error('This file is too large for the XRP.');
+        // https://forum.micropython.org/viewtopic.php?t=10659&p=58710
+        const writeFileScript = "import micropython\n" +
+            "import sys\n" +
+            "import time\n" +
+            "blocksize = " + this.connection?.XRP_SEND_BLOCK_SIZE + "\n" +
+            "micropython.kbd_intr(-1)\n" +
+            "time.sleep(0.035)\n" +
+            "print('started')\n" +
+            "w = open('" + filePath + "','wb')\n" +
 
-        await this.withFileTransfer(connection, async () => {
-            const setProgress = (value: number) => {
-                if (usePercent) AppMgr.getInstance().emit(EventType.EVENT_PROGRESS, value.toString());
-            };
-            setProgress(0);
-            const parent = filePath.substring(0, filePath.lastIndexOf('/'));
-            if (parent && parent !== '/') await this.createDirectoryOn(connection, parent);
-            const tag = transferTag();
-            const ready = tag + '_READY';
-            const saved = tag + '_SAVED';
-            const blockSize = connection.XRP_SEND_BLOCK_SIZE;
-            const digest = await fileDigest(bytes);
-            const response = await connection.writeUtilityCmdRaw(
-                writeFileScript(filePath, tag, bytes.length, digest, blockSize), true, 1, ready,
-            );
-            if (!responseHasMarker(response, ready)) throw new Error(`The XRP could not prepare to save ${filePath}.`);
+            "byte_count_to_read = " + bytes.length + "\n" +
+            "read_byte_count = 0\n" +
+            "read_buffer = bytearray(blocksize)\n" +
+            "specialStartIndex = 0\n" +
+            "specialEndIndex = blocksize \n" +
+            "if byte_count_to_read > 0:\n" +
+            "  while True:\n" +
+            "    read_byte_count = read_byte_count + sys.stdin.buffer.readinto(read_buffer, blocksize)\n" +
 
-            connection.startReaduntil(saved);
-            // ASCII keeps control characters out of stdin. The final newline
-            // releases the normal stdin reader without changing Ctrl+C behavior.
-            const payload = new TextEncoder().encode(encodeHex(bytes) + '\n');
-            for (let offset = 0; offset < payload.length; offset += blockSize) {
-                await connection.writeToDevice(payload.subarray(offset, offset + blockSize));
-                setProgress(3 + 92 * Math.min(offset + blockSize, payload.length) / payload.length);
+            //"    if byte_count_to_read == -1:\n" +
+            //"        byte_count_to_read = int(read_buffer[0:7].decode('utf-8'))\n" +
+            //"        print(byte_count_to_read)\n" +
+            // "        sys.stdout.write('EOF')\n" +
+            //"        specialIndex = 7\n" +
+
+            "    if read_byte_count >= byte_count_to_read:\n" +
+            "        specialEndIndex = blocksize - (read_byte_count - byte_count_to_read)\n" +
+            "        read_byte_count = read_byte_count - blocksize + specialEndIndex\n" +
+
+            "    w.write(bytearray(read_buffer[0:specialEndIndex]))\n" +
+            //"    specialIndex = 0\n" +
+            // "    print(read_byte_count)\n" +
+            // "    sys.stdout.write('EOF')\n" +
+            //"    print('counts ' + str(read_byte_count) + ' of ' + str(byte_count_to_read))\n" +
+            "    if read_byte_count >= byte_count_to_read:\n" +
+            "        break\n" +
+            //"print('upload file done')\n" +
+            "w.close()\n" +
+
+            "micropython.kbd_intr(0x03)\n";
+
+
+
+        const startResponse = await this.connection?.writeUtilityCmdRaw(
+            writeFileScript,
+            true,
+            1,
+            "started",
+        );
+        if (!startResponse?.some((line) => line.includes("started"))) {
+            throw new Error(`The XRP did not start receiving ${filePath}.`);
+        }
+
+        // https://stackoverflow.com/a/1127966
+        //var bytesLenStr = "" + bytes.length;
+        //while (bytesLenStr.length < 7) {
+        //    bytesLenStr = "0" + bytesLenStr;
+        //}
+        //await this.writeToDevice(bytesLenStr);
+
+        if(usePercent) {
+            AppMgr.getInstance().emit(EventType.EVENT_PROGRESS, '3');
+        }
+
+        const numberOfChunks = Math.ceil(bytes.length / this.connection!.XRP_SEND_BLOCK_SIZE);
+        let currentPercent = 3;
+        const endingPercent = 100;
+        const percentStep = numberOfChunks > 0
+            ? (endingPercent - currentPercent) / numberOfChunks
+            : 0;
+
+
+        let bytesSent = 0;
+        for (let b = 0; b < numberOfChunks; b++) {
+            let writeDataCMD = bytes.slice(b * this.connection!.XRP_SEND_BLOCK_SIZE, (b + 1) * this.connection!.XRP_SEND_BLOCK_SIZE);
+
+            bytesSent = bytesSent + writeDataCMD.length;
+
+            if (bytesSent == bytes.length && writeDataCMD.length < this.connection!.XRP_SEND_BLOCK_SIZE) {
+                const fillerArray = new Uint8Array(this.connection!.XRP_SEND_BLOCK_SIZE - writeDataCMD.length);
+                for (let i = 0; i < fillerArray.length; i++) {
+                    fillerArray[i] = 255;
+                }
+
+                const finalArray = new Uint8Array(writeDataCMD.length + fillerArray.length);
+                finalArray.set(writeDataCMD, 0);
+                finalArray.set(fillerArray, writeDataCMD.length);
+                writeDataCMD = finalArray;
             }
-            if (!responseHasMarker(await connection.haltUntilRead(1, 150, true), saved)) {
-                throw new Error(`The XRP did not confirm the verified save of ${filePath}.`);
-            }
-            setProgress(100);
-        });
+
+            await this.connection?.writeToDevice(writeDataCMD);
+
+            /*
+                        if(this.WRITER != undefined){
+                            // this.startReaduntil("EOF");
+                            await this.WRITER.write(writeDataCMD);
+                            //console.log("Sent file chunk: " + b);
+                            // await this.haltUntilRead(0);
+                        }else{
+                            if(this.DEBUG_CONSOLE_ON) console.log("%cNot writing to device, none connected", "color: red");
+                        }
+            */
+
+            currentPercent = currentPercent + percentStep;
+            this.cmdLogger.debug('UploadFile current percent: ' + currentPercent);
+            //if (usePercent) window.setPercent?.(currentPercent); TODO: show percentage
+            if (usePercent) 
+                AppMgr.getInstance().emit(EventType.EVENT_PROGRESS, currentPercent.toString());    
+        }
+
+        // await this.haltUntilRead(1);
+        await this.connection?.getToNormal(3);
+        } finally {
+            this.BUSY = false;
+        }
     }
 
     public async prepareForRun(): Promise<void> {
@@ -1096,13 +1137,33 @@ export class CommandToXRPMgr {
     }
 
     async getFileContents(filePath: string): Promise<number[]> {
-        const connection = this.connection;
-        if (!connection?.isConnected()) throw new Error('No XRP is connected.');
-        return this.withFileTransfer(connection, async () => {
-            const tag = transferTag();
-            const response = await connection.writeUtilityCmdRaw(readFileScript(filePath, tag), true, 1);
-            return decodeFileResponse(response, tag);
-        });
+        if (this.BUSY == true) {
+            return [];
+        }
+        this.BUSY = true;
+
+        const cmd = "import sys\n" +
+            "chunk_size = 200\n" +
+            "onboard_file = open('" + filePath + "', 'rb')\n" +
+            "while True:\n" +
+            "    data = onboard_file.read(chunk_size)\n" +
+            "    if not data:\n" +
+            "        break\n" +
+            "    sys.stdout.buffer.write(data)\n" +
+            //"    sys.stdout.write('read more')\n" +
+            "onboard_file.close()\n" +
+            "sys.stdout.write('###DONE READING FILE###')\n";
+
+        const hiddenLines = await this.connection?.writeUtilityCmdRaw(cmd, true, 1, "###DONE READING FILE###");
+        let lines = hiddenLines!.join('\r\n');
+        if(lines.length > 0){ 
+            lines = lines.slice(2, lines[0].length - 27);  // Get rid of 'OK' and '###DONE READING FILE###'
+        }
+
+        this.BUSY = false;
+        await this.connection?.getToNormal(3);
+        return Array.from(new TextEncoder().encode(lines));
+
     }
     
 

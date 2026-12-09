@@ -343,11 +343,6 @@ export default class AppMgr {
         return this._connectionMgr?.getActiveRobotSessionId() ?? null;
     }
 
-    public getFileCommands(sessionId: string | null = this.getActiveRobotSessionId()) {
-        if (!this._connectionMgr) throw new Error('Connection manager is not initialized');
-        return this._connectionMgr.getFileCommands(sessionId);
-    }
-
     public getActiveRobotRuntimeState(): IDERobotRuntimeState {
         return this._connectionMgr?.getActiveRobotRuntimeState() ?? 'idle';
     }

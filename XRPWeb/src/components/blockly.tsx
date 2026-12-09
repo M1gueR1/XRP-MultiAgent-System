@@ -172,6 +172,10 @@ function BlocklyEditor({ tabId, tabName }: BlocklyEditorProps) {
                 const code = blocklyToPython(ws);
                 console.log('Saving blockly', activeTab, code);
                 await EditorMgr.getInstance().saveEditor(tabId, code);
+                EditorMgr.getInstance().SaveToLocalStorage(
+                    EditorMgr.getInstance().getEditorSession(tabId) as EditorSession,
+                    code
+                );
             }
         }
     }, []);
@@ -355,7 +359,7 @@ function BlocklyEditor({ tabId, tabName }: BlocklyEditorProps) {
                 const loadEditor = (name: string, content: string) => {
                     const lines: string[] | undefined = content.split('##XRPBLOCKS ');
                     const blockContent = lines.length > 1 ? lines[1] : lines[0];
-                    const loadContent = { name, path: editorSession.path, content: blockContent, robotSessionId: editorSession.robotSessionId };
+                    const loadContent = { name: name, path: editorSession.path, content: blockContent };
                     AppMgr.getInstance().emit(EventType.EVENT_EDITOR_LOAD, JSON.stringify(loadContent));                    
                 };
                 setTimeout(loadEditor, 100, nameRef.current, editorSession.content);

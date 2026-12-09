@@ -197,7 +197,6 @@ export default class ConnectionMgr {
         this.switchingUSBSession = true;
         try {
             this.activateUSBRecord(record);
-            this.appMgr.emit(EventType.EVENT_FILESYS, record.filesystemCache ?? '{}');
             this.appMgr.emit(EventType.EVENT_CONNECTION_STATUS, ConnectionState.Connected.toString());
             if (record.runtimeState !== 'idle') {
                 this.emitCachedFilesystem(record);
@@ -360,7 +359,6 @@ export default class ConnectionMgr {
         this.switchingBLESession = true;
         try {
             this.activateBLERecord(record);
-            this.appMgr.emit(EventType.EVENT_FILESYS, record.filesystemCache ?? '{}');
             this.appMgr.emit(EventType.EVENT_CONNECTION_STATUS, ConnectionState.Connected.toString());
             if (record.runtimeState !== 'idle') {
                 this.emitCachedFilesystem(record);
@@ -586,19 +584,6 @@ export default class ConnectionMgr {
         return this.activeUSBSessionId ?? this.activeBLESessionId;
     }
 
-    public getFileCommands(sessionId: string | null): CommandToXRPMgr {
-        if (this.switchingBLESession || this.switchingUSBSession) {
-            throw new Error('Wait for the XRP switch to finish before opening or saving files.');
-        }
-        if (sessionId === null) return this.cmdToXRPMgr;
-        const record = this.getRobotRecord(sessionId);
-        if (!record?.connection.isConnected()) throw new Error('The XRP for this file is disconnected.');
-        if (this.cmdToXRPMgr.BUSY && this.activeConnection === record.connection) {
-            throw new Error('The XRP is busy. Wait for the current operation to finish.');
-        }
-        return record.commands;
-    }
-
     public getActiveRobotRuntimeState(): IDERobotRuntimeState {
         const active = this.getActiveRobotRecord();
         return active?.runtimeState ?? 'idle';
@@ -657,7 +642,7 @@ export default class ConnectionMgr {
         const record = this.getRobotRecord(sessionId);
         if (!record) throw new Error(`Unknown XRP session: ${sessionId}`);
         if (!record.connection.isConnected()) return;
-        if (record.connection.isBusy() || CommandToXRPMgr.isTransferringFile(record.connection)) return;
+        if (record.connection.isBusy()) return;
         record.connection.writeToDevice(data);
     }
 
@@ -1397,14 +1382,14 @@ export default class ConnectionMgr {
         const filesystemJson = await record.commands.getOnBoardFSTree(false);
         if (filesystemJson) {
             record.filesystemCache = filesystemJson;
-            if (record.sessionId === this.getActiveRobotSessionId()) this.appMgr.emit(EventType.EVENT_FILESYS, filesystemJson);
+            this.appMgr.emit(EventType.EVENT_FILESYS, filesystemJson);
         } else {
             this.emitCachedFilesystem(record);
         }
     }
 
     private emitCachedFilesystem(record: IDERobotSessionRecord): void {
-        if (record.filesystemCache && record.sessionId === this.getActiveRobotSessionId()) {
+        if (record.filesystemCache) {
             this.appMgr.emit(EventType.EVENT_FILESYS, record.filesystemCache);
         }
     }

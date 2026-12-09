@@ -3,6 +3,7 @@ import { FileData, FolderItem } from '@/utils/types';
 import { useEffect, useState } from 'react';
 import FolderTree from '../folder-tree';
 import DialogFooter from './dialog-footer';
+import { CommandToXRPMgr } from '@/managers/commandstoxrpmgr';
 import { useTranslation } from 'react-i18next';
 import { Constants } from '@/utils/constants';
 import { fireGoogleUserTree, getUsernameFromEmail } from '@/utils/google-utils';
@@ -20,7 +21,6 @@ function UploadFileDlg({ files, toggleDialog }: UploadFileDlgProps) {
     const [isConnected, setConnected] = useState(false);
     const [isLogin, setIsLogin] = useState(false);
     const [gFolderId, setGFolderId] = useState<string>('');
-    const [sessionId, setSessionId] = useState<string | null>(null);
 
     /**
      * handleFileUpload - upload the selected files to the selected folder
@@ -28,27 +28,29 @@ function UploadFileDlg({ files, toggleDialog }: UploadFileDlgProps) {
     const handleFileUpload = async () => {
         toggleDialog();
         if (!fileList) return;
-        const app = AppMgr.getInstance();
-        app.emit(EventType.EVENT_SHOWPROGRESS, Constants.SHOW_PROGRESS);
-        try {
-            const commands = isConnected && !isLogin ? app.getFileCommands(sessionId) : undefined;
-            for (const file of fileList) {
-                if (isLogin) {
-                    const mimeType = file.name.endsWith('.py') ? 'text/x-python'
-                        : file.name.endsWith('.blocks') ? 'application/json' : 'text/plain';
-                    await app.driveService.uploadFile(new Blob([file.content], { type: mimeType }), file.name, mimeType, gFolderId);
-                } else if (commands) {
-                    await commands.uploadFile(selectedFolder + '/' + file.name, file.content, true);
-                }
+        AppMgr.getInstance().emit(EventType.EVENT_SHOWPROGRESS, Constants.SHOW_PROGRESS);
+        
+        for (const file of fileList) {
+            const path = selectedFolder + '/' + file.name;
+            if (isLogin) {
+                const minetype = file.name.includes('.py')
+                            ? 'text/x-python' : file.name.includes('.blocks')
+                            ? 'application/json' : 'text/plain';
+                const blob = new Blob([file.content], { type: minetype });
+
+                AppMgr.getInstance().driveService.uploadFile(blob, file.name, minetype, gFolderId);
+            } else if (isConnected) {
+                await CommandToXRPMgr.getInstance().uploadFile(path, file.content, true);
             }
-            if (commands && app.getActiveRobotSessionId() === sessionId) await commands.getOnBoardFSTree();
-            if (isLogin) fireGoogleUserTree(getUsernameFromEmail(app.authService.userProfile.email) ?? '');
-        } catch (error) {
-            app.emit(EventType.EVENT_UPLOAD_DONE, '');
-            app.emit(EventType.EVENT_ALERT, error instanceof Error ? error.message : String(error));
-            return;
+        };
+
+        if (isConnected) {
+            await CommandToXRPMgr.getInstance().getOnBoardFSTree();
+        } else if (isLogin) {
+            const username = getUsernameFromEmail(AppMgr.getInstance().authService.userProfile.email);
+            fireGoogleUserTree(username ?? '');
         }
-        app.emit(EventType.EVENT_UPLOAD_DONE, '');
+        toggleDialog();
     }
 
     /**
@@ -65,7 +67,6 @@ function UploadFileDlg({ files, toggleDialog }: UploadFileDlgProps) {
         setFileList(files);
         setFolderItem(AppMgr.getInstance().getFolderList());
         setConnected(AppMgr.getInstance().getConnection()?.isConnected() ?? false);
-        setSessionId(AppMgr.getInstance().getActiveRobotSessionId());
         setIsLogin(AppMgr.getInstance().authService.isLogin);
 
     }, [files]);

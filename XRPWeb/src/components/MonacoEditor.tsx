@@ -1,5 +1,5 @@
 import '@codingame/monaco-vscode-python-default-extension';
-import '@codingame/monaco-vscode-theme-defaults-default-extension';
+import { whenReady as whenThemesReady } from '@codingame/monaco-vscode-theme-defaults-default-extension';
 import { useEffect, useRef, useState } from 'react';
 import * as monaco from 'monaco-editor/esm/vs/editor/editor.api';
 import { initialize } from 'vscode/services';
@@ -50,6 +50,14 @@ window.MonacoEnvironment = {
 
 let initPromise: Promise<void> | null = null;
 
+function applyEditorTheme(theme: string): Promise<void> {
+    return updateUserConfiguration(JSON.stringify({
+        'editor.fontSize': Constants.DEFAULT_FONTSIZE,
+        'window.autoDetectColorScheme': false,
+        'workbench.colorTheme': theme === Themes.DARK ? 'Default Dark Modern' : 'Default Light Modern',
+    }));
+}
+
 const ensureMonacoInitialized = () => {
     if (initPromise) {
         return initPromise;
@@ -88,7 +96,12 @@ const ensureMonacoInitialized = () => {
             }
         }
         
-        await whenReady();
+        await Promise.all([whenReady(), whenThemesReady()]);
+        const app = AppMgr.getInstance();
+        app.on(EventType.EVENT_THEME, (theme) => {
+            void applyEditorTheme(theme).catch((error) => console.error('Could not apply the code editor theme:', error));
+        });
+        await applyEditorTheme(app.getTheme());
 
         // extension configuration derived from:
         // https://github.com/microsoft/pyright/blob/main/packages/vscode-pyright/package.json
@@ -241,6 +254,10 @@ const MonacoEditor = ({
             const activeTab = localStorage.getItem(StorageKeys.ACTIVETAB)?.replace(/^"|"$/g, '');
             if (activeTab === tabId) {
                 await EditorMgr.getInstance().saveEditor(tabId, code);
+                EditorMgr.getInstance().SaveToLocalStorage(
+                    EditorMgr.getInstance().getEditorSession(tabId) as EditorSession,
+                    code,
+                );
             }
         }
 
@@ -248,11 +265,6 @@ const MonacoEditor = ({
             EditorMgr.getInstance().hasEditorSession(tabId) &&
             !EditorMgr.getInstance().hasSubscription(tabId)
         ) {
-            AppMgr.getInstance().on(EventType.EVENT_THEME, (theme) => {
-                console.log('Monaco set theme to ${selectedTheme}');
-                if (editor.current != null)
-                    monaco.editor.setTheme(theme === Themes.DARK ? 'Default Dark Modern' : 'vs');
-            });
 
             AppMgr.getInstance().on(EventType.EVENT_EDITOR_LOAD, (content) => {
                 console.log('Editor Content', content);
@@ -308,10 +320,6 @@ const MonacoEditor = ({
 
         if (isReady && editorRef.current) {
             if (editor.current === null) {
-                updateUserConfiguration(`{
-                    "editor.fontSize": ${Constants.DEFAULT_FONTSIZE},
-                    "workbench.colorTheme": "${AppMgr.getInstance().getTheme() === Themes.DARK ? 'Default Dark Modern' : 'vs'}"
-                }`);
 
                 editor.current = monaco.editor.create(editorRef.current, {
                     value: value,
@@ -331,7 +339,7 @@ const MonacoEditor = ({
     
                 editor.current.onDidChangeModelContent(() => {
                     const code = editor.current?.getValue();
-                    if (code !== undefined) {
+                    if (code) {
                         EditorMgr.getInstance().updateEditorSessionChange(tabId, true);
                         EditorMgr.getInstance().SaveToLocalStorage(
                             EditorMgr.getInstance().getEditorSession(tabId) as EditorSession,
