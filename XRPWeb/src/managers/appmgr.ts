@@ -68,6 +68,8 @@ export enum EventType {
     EVENT_HIDE_BLUETOOTH_CONNECTING = 'hide-bluetooth-connecting', // Hide Bluetooth connecting dialog
     EVENT_EDITOR_NAME_CHANGED = 'editor-name-changed', // Editor name changed
     EVENT_USB_FLEET = 'usb-fleet', // multi-USB robot connection and selection updates
+    EVENT_BLE_REPAIR_REQUEST = 'ble-repair-request',
+    EVENT_BLE_STARTUP_STATUS = 'ble-startup-status',
     EVENT_BLE_IDE_FLEET = 'ble-ide-fleet', // multi-Bluetooth full IDE connection updates
     EVENT_CREATE_MULTI_ROBOT_EDITOR = 'create-multi-robot-editor',
     EVENT_MULTI_ROBOT_SAVE_REQUEST = 'multi-robot-save-request',
@@ -111,6 +113,8 @@ type Events = {
     [EventType.EVENT_EDITOR_NAME_CHANGED]: string;
     [EventType.EVENT_USB_FLEET]: string;
     [EventType.EVENT_BLE_IDE_FLEET]: string;
+    [EventType.EVENT_BLE_REPAIR_REQUEST]: { sessionId: string; alias: string };
+    [EventType.EVENT_BLE_STARTUP_STATUS]: { sessionId: string; message: string };
     [EventType.EVENT_CREATE_MULTI_ROBOT_EDITOR]: string;
     [EventType.EVENT_MULTI_ROBOT_SAVE_REQUEST]: string;
     [EventType.EVENT_MULTI_ROBOT_RUN_CHOICE]: string;
@@ -261,7 +265,7 @@ export default class AppMgr {
      * @param eventName
      * @param eventData
      */
-    public emit(eventName: EventType, eventData: string): void {
+    public emit<K extends EventType>(eventName: K, eventData: Events[K]): void {
         this._emitter.emit(eventName, eventData);
     }
 
@@ -341,6 +345,10 @@ export default class AppMgr {
 
     public getActiveRobotSessionId(): string | null {
         return this._connectionMgr?.getActiveRobotSessionId() ?? null;
+    }
+
+    public isActiveIDERobotReady(): boolean {
+        return this._connectionMgr?.isActiveIDERobotReady() ?? false;
     }
 
     public getActiveRobotRuntimeState(): IDERobotRuntimeState {

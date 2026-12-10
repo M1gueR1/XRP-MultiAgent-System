@@ -3,29 +3,48 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BLERobotFleetSnapshot, BLERobotSessionSnapshot } from '@/connections/bluetoothFleetTypes';
 import BluetoothConnectionGame from '../BluetoothConnectionGame';
 import BluetoothConnectionGameDialog from '../BluetoothConnectionGameDialog';
+import BluetoothRepairDialog from '../BluetoothRepairDialog';
 
 const app = vi.hoisted(() => {
-    const listeners = new Map<string, Set<(value: string) => void>>();
+    const listeners = new Map<string, Set<(value: unknown) => void>>();
     return {
         snapshot: { supported: true, activeSessionId: null, sessions: [] } as BLERobotFleetSnapshot,
         listeners,
         getBluetoothIDEFleetSnapshot: () => app.snapshot,
-        on: vi.fn((event: string, listener: (value: string) => void) => {
+        on: vi.fn((event: string, listener: (value: unknown) => void) => {
             if (!listeners.has(event)) listeners.set(event, new Set());
             listeners.get(event)!.add(listener);
         }),
-        eventOff: vi.fn((event: string, listener: (value: string) => void) => listeners.get(event)?.delete(listener)),
+        eventOff: vi.fn((event: string, listener: (value: unknown) => void) => listeners.get(event)?.delete(listener)),
+        emit: (event: string, value: unknown) => listeners.get(event)?.forEach((listener) => listener(value)),
         disconnectBluetoothRobot: vi.fn(),
+        disconnectBluetoothIDERobot: vi.fn(async (_id: string) => undefined),
+        requestUSBRobotPort: vi.fn(async () => ({ usb: 'selected' })),
+        repairBluetoothIDERobotOverUSB: vi.fn(async (
+            _id: string,
+            _port: unknown,
+            progress: (value: number, message: string) => void,
+        ) => {
+            progress(70, 'Applying safe startup');
+            return '/main_autorun_backup.py';
+        }),
+        reconnectBluetoothIDERobotWithChooser: vi.fn(async (_id: string) => undefined),
     };
 });
 
 vi.mock('@/managers/appmgr', () => ({
     default: { getInstance: () => app },
-    EventType: { EVENT_SHOWBLUETOOTH_CONNECTING: 'show', EVENT_HIDE_BLUETOOTH_CONNECTING: 'hide', EVENT_BLE_IDE_FLEET: 'fleet' },
+    EventType: {
+        EVENT_SHOWBLUETOOTH_CONNECTING: 'show',
+        EVENT_HIDE_BLUETOOTH_CONNECTING: 'hide',
+        EVENT_BLE_IDE_FLEET: 'fleet',
+        EVENT_BLE_REPAIR_REQUEST: 'repair',
+        EVENT_BLE_STARTUP_STATUS: 'startup',
+    },
 }));
 
-function emit(event: string, value = '') {
-    act(() => app.listeners.get(event)?.forEach((listener) => listener(value)));
+function emit(event: string, value: unknown = '') {
+    act(() => app.emit(event, value));
 }
 
 function session(sessionId: string, state: BLERobotSessionSnapshot['state'], error?: string): BLERobotSessionSnapshot {
@@ -51,6 +70,7 @@ beforeEach(() => {
 afterEach(() => {
     cleanup();
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     vi.useRealTimers();
     if (originalShowModal) Object.defineProperty(HTMLDialogElement.prototype, 'showModal', originalShowModal);
     else Reflect.deleteProperty(HTMLDialogElement.prototype, 'showModal');
@@ -204,5 +224,29 @@ describe('Bluetooth connection game lifecycle', () => {
         expect(screen.queryByText('XRP connected')).not.toBeInTheDocument();
         updateFleet([session('A', 'connected'), session('B', 'connected')]);
         expect(screen.getByText('XRP connected')).toBeInTheDocument();
+    });
+
+    it('offers USB repair for the failed robot and reopens the chooser from Exit', async () => {
+        vi.stubGlobal('navigator', { serial: {} });
+        render(<><BluetoothConnectionGameDialog /><BluetoothRepairDialog /></>);
+        emit('show');
+        updateFleet([{ ...session('A', 'error', 'Console unavailable'), deviceName: 'XRP-724e7' }]);
+        fireEvent.click(screen.getByRole('button', { name: 'Repair connection' }));
+        expect(app.disconnectBluetoothIDERobot).toHaveBeenCalledWith('A');
+        expect(app.requestUSBRobotPort).not.toHaveBeenCalled();
+        fireEvent.click(await screen.findByRole('button', { name: 'Access USB' }));
+        expect(await screen.findByText('Connection restored')).toBeInTheDocument();
+        expect(screen.getByRole('progressbar')).toHaveAttribute('aria-valuenow', '100');
+        expect(app.repairBluetoothIDERobotOverUSB).toHaveBeenCalledWith('A', { usb: 'selected' }, expect.any(Function));
+        fireEvent.click(screen.getByRole('button', { name: 'Exit' }));
+        expect(app.reconnectBluetoothIDERobotWithChooser).toHaveBeenCalledWith('A');
+    });
+
+    it('shows the startup result for the selected robot', () => {
+        render(<BluetoothConnectionGameDialog />);
+        updateFleet([session('A', 'initializing')]);
+        emit('startup', { sessionId: 'A', message: 'Safe startup enabled.' });
+        updateFleet([session('A', 'connected')]);
+        expect(screen.getByText('XRP A — Safe startup enabled.')).toBeInTheDocument();
     });
 });

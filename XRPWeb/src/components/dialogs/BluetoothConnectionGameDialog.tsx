@@ -19,6 +19,8 @@ function isPending(session: BLERobotSessionSnapshot) {
 export default function BluetoothConnectionGameDialog() {
     const [snapshot, setSnapshot] = useState(() => AppMgr.getInstance().getBluetoothIDEFleetSnapshot());
     const [attempt, setAttempt] = useState<Attempt | null>(null);
+    const [stalled, setStalled] = useState(false);
+    const [startupMessages, setStartupMessages] = useState<Record<string, string>>({});
     const snapshotRef = useRef(snapshot);
     const attemptRef = useRef<Attempt | null>(null);
     const nextId = useRef(0);
@@ -32,6 +34,7 @@ export default function BluetoothConnectionGameDialog() {
             setAttempt(next);
         }
         function begin(current: BLERobotFleetSnapshot, awaitingSession: boolean) {
+            setStartupMessages({});
             publish({
                 id: ++nextId.current,
                 sessionIds: current.sessions.filter(isPending).map((session) => session.sessionId),
@@ -80,6 +83,10 @@ export default function BluetoothConnectionGameDialog() {
                 }
             });
         }
+        function handleStartupStatus({ sessionId, message }: { sessionId: string; message: string }) {
+            setStartupMessages((current) => ({ ...current, [sessionId]: message }));
+        }
+        app.on(EventType.EVENT_BLE_STARTUP_STATUS, handleStartupStatus);
         app.on(EventType.EVENT_SHOWBLUETOOTH_CONNECTING, handleShow);
         app.on(EventType.EVENT_HIDE_BLUETOOTH_CONNECTING, handleHide);
         app.on(EventType.EVENT_BLE_IDE_FLEET, handleFleet);
@@ -89,6 +96,7 @@ export default function BluetoothConnectionGameDialog() {
         if (initial.sessions.some(isPending)) begin(initial, false);
         return () => {
             subscribed = false;
+            app.eventOff(EventType.EVENT_BLE_STARTUP_STATUS, handleStartupStatus);
             app.eventOff(EventType.EVENT_SHOWBLUETOOTH_CONNECTING, handleShow);
             app.eventOff(EventType.EVENT_HIDE_BLUETOOTH_CONNECTING, handleHide);
             app.eventOff(EventType.EVENT_BLE_IDE_FLEET, handleFleet);
@@ -117,6 +125,14 @@ export default function BluetoothConnectionGameDialog() {
         setAttempt(next);
     }
 
+    const pending = snapshot.sessions.some((session) => attempt?.sessionIds.includes(session.sessionId) && isPending(session));
+    useEffect(() => {
+        setStalled(false);
+        if (!visible || !pending) return;
+        const timeout = window.setTimeout(() => setStalled(true), 30000);
+        return () => window.clearTimeout(timeout);
+    }, [visible, pending, attempt?.id]);
+
     if (!visible || !attempt) return null;
     const sessions = snapshot.sessions.filter((session) => attempt.sessionIds.includes(session.sessionId));
     let status: BluetoothGameStatus = 'connecting';
@@ -129,9 +145,31 @@ export default function BluetoothConnectionGameDialog() {
     }
     const error = sessions.find((session) => session.error)?.error ?? 'The XRP is disconnected. Close this window to reconnect or repair its connection.';
 
+    const repair = 'serial' in navigator && sessions.find((session) =>
+        session.deviceName?.match(/^XRP-[0-9a-f]{5}$/i) &&
+        (session.state === 'error' || session.state === 'disconnected' || (stalled && isPending(session))),
+    );
+    const onRepair = repair ? () => {
+        close();
+        AppMgr.getInstance().emit(EventType.EVENT_BLE_REPAIR_REQUEST, {
+            sessionId: repair.sessionId,
+            alias: repair.alias,
+        });
+    } : undefined;
+
     return createPortal(
         <dialog ref={dialogRef} aria-labelledby="bluetooth-game-title" onCancel={(event) => { event.preventDefault(); close(); }} className="fixed inset-0 m-auto max-h-[calc(100dvh-2rem)] w-[calc(100vw-2rem)] max-w-lg overflow-y-auto rounded-md border border-mountain-mist-200 bg-[#000000] p-0 text-[#ffffff] shadow-xl backdrop:bg-[#000000]/70">
-            <BluetoothConnectionGame key={attempt.id} status={status} robotNames={sessions.map((session) => session.alias)} error={error} onClose={close} />
+            <BluetoothConnectionGame
+                key={attempt.id}
+                status={status}
+                robotNames={sessions.map((session) => session.alias)}
+                error={error}
+                onClose={close}
+                onRepair={onRepair}
+                startupMessages={sessions.flatMap(({ sessionId, alias }) =>
+                    startupMessages[sessionId] ? [`${alias} — ${startupMessages[sessionId]}`] : [],
+                )}
+            />
         </dialog>,
         document.body,
     );

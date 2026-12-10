@@ -1,5 +1,4 @@
 import { useEffect, useRef, useState } from "react";
-import { createPortal } from "react-dom";
 import { FaProjectDiagram, FaTrash } from "react-icons/fa";
 import {
   getRobotFleetManager,
@@ -21,15 +20,6 @@ const appMgr = AppMgr.getInstance();
 const INITIAL_STATUS = "Ready. Add each cable-connected XRP, then choose which robot owns the IDE files.";
 const PREFERRED_PROGRAMS_STORAGE_KEY = "xrp-multiagent-preferred-programs-v1";
 const PREFERRED_FOLDERS_STORAGE_KEY = "xrp-multiagent-preferred-folders-v1";
-
-type BLERepairDialog = {
-  sessionId: string;
-  alias: string;
-  stage: "disconnecting" | "ready" | "working" | "complete" | "error";
-  progress: number;
-  message: string;
-  backupPath?: string;
-};
 
 function readPreferredPrograms(): Record<string, string> {
   if (typeof localStorage === "undefined") return {};
@@ -118,9 +108,6 @@ export default function MultiAgentLabWidget() {
   const [preferredPrograms, setPreferredPrograms] = useState<Record<string, string>>(() => readPreferredPrograms());
   const [preferredFolders, setPreferredFolders] = useState<Record<string, string>>(() => readPreferredFolders());
   const [runChoiceEnabled, setRunChoiceEnabled] = useState(() => appMgr.isMultiRobotRunChoiceEnabled());
-  const [repairingBLESessionId, setRepairingBLESessionId] = useState<string | null>(null);
-  const [bleRepairDialog, setBLERepairDialog] = useState<BLERepairDialog | null>(null);
-  const [bluetoothReadyAfterRepair, setBluetoothReadyAfterRepair] = useState<Record<string, boolean>>({});
   const [stalledBLESessions, setStalledBLESessions] = useState<string[]>([]);
   const currentDashboardEmotion = useRef<{ emotionId: number; generation: number } | null>(null);
   const deliveredEmotionGeneration = useRef(new Map<number, number>());
@@ -243,67 +230,6 @@ export default function MultiAgentLabWidget() {
     } catch (error) {
       setStatus(error instanceof Error ? error.message : String(error));
     }
-  };
-
-  const openBLERepair = async (sessionId: string, alias: string) => {
-    setRepairingBLESessionId(sessionId);
-    setBLERepairDialog({ sessionId, alias, stage: "disconnecting", progress: 5, message: "Disconnecting Bluetooth..." });
-    try {
-      await appMgr.disconnectBluetoothIDERobot(sessionId);
-      setBLERepairDialog((current) => current?.sessionId === sessionId
-        ? { ...current, stage: "ready", progress: 10, message: "Connect this XRP by USB, then grant USB access." }
-        : current);
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : String(error);
-      setBLERepairDialog((current) => current?.sessionId === sessionId
-        ? { ...current, stage: "error", message: `Could not disconnect Bluetooth: ${detail}` }
-        : current);
-      setRepairingBLESessionId(null);
-    }
-  };
-
-  const repairBLEOverUSB = (sessionId: string) => {
-    setBLERepairDialog((current) => current?.sessionId === sessionId
-      ? { ...current, stage: "working", progress: 15, message: "Waiting for USB access..." }
-      : current);
-    const portPromise = appMgr.requestUSBRobotPort();
-    void (async () => {
-      try {
-        const port = await portPromise;
-        const backupPath = await appMgr.repairBluetoothIDERobotOverUSB(sessionId, port, (progress, message) => {
-          setBLERepairDialog((current) => current?.sessionId === sessionId
-            ? { ...current, progress, message }
-            : current);
-        });
-        setBluetoothReadyAfterRepair((current) => ({ ...current, [sessionId]: true }));
-        setBLERepairDialog((current) => current?.sessionId === sessionId
-          ? { ...current, stage: "complete", progress: 100, message: "Connection restored", backupPath }
-          : current);
-      } catch (error) {
-        if (error instanceof DOMException && error.name === "NotFoundError") {
-          setBLERepairDialog((current) => current?.sessionId === sessionId
-            ? { ...current, stage: "ready", progress: 10, message: "USB selection was canceled. Select this XRP to continue." }
-            : current);
-          return;
-        }
-        const detail = error instanceof Error ? error.message : String(error);
-        setBLERepairDialog((current) => current?.sessionId === sessionId
-          ? { ...current, stage: "error", message: detail }
-          : current);
-      }
-    })();
-  };
-
-  const connectRepairedBluetooth = (sessionId: string, alias: string) => {
-    setBLERepairDialog(null);
-    setRepairingBLESessionId(null);
-    setStatus(`Select ${alias} in the Bluetooth device chooser...`);
-    void appMgr.reconnectBluetoothIDERobotWithChooser(sessionId).then(() => {
-      setBluetoothReadyAfterRepair((current) => ({ ...current, [sessionId]: false }));
-      setStatus(`${alias} connected over Bluetooth.`);
-    }).catch((error: unknown) => {
-      setStatus(error instanceof Error ? error.message : String(error));
-    });
   };
 
   const openRobotTerminal = (sessionId: string, alias: string) => {
@@ -592,8 +518,7 @@ export default function MultiAgentLabWidget() {
               <div className="mt-2 flex flex-wrap gap-1 text-xs">
                 {session.state === "connected" && <button className="rounded-lg border px-2 py-1 disabled:opacity-50" disabled={session.active} onClick={() => void run(() => appMgr.selectBluetoothIDERobot(session.sessionId), `${session.alias} now owns the IDE files, terminal, save, and run controls.`)}>{session.active ? "IDE files active" : "Open this XRP in IDE"}</button>}
                 {session.state === "connected" && <button className="rounded-lg border border-emerald-300 px-2 py-1 text-emerald-100 transition hover:bg-emerald-500 hover:text-black" onClick={() => openRobotTerminal(session.sessionId, session.alias)}>Open terminal</button>}
-                {(session.state === "disconnected" || session.state === "error" || stalledBLESessions.includes(session.sessionId)) && !bluetoothReadyAfterRepair[session.sessionId] && <button className="rounded-lg border border-cyan-300 px-2 py-1 text-cyan-100 disabled:opacity-50" disabled={repairingBLESessionId !== null || !usbSnapshot.supported} onClick={() => void openBLERepair(session.sessionId, session.alias)}>{repairingBLESessionId === session.sessionId ? "Repairing..." : "Repair connection"}</button>}
-                {bluetoothReadyAfterRepair[session.sessionId] && session.state !== "connected" && <button className="rounded-lg border border-green-300 px-2 py-1 text-green-100" onClick={() => connectRepairedBluetooth(session.sessionId, session.alias)}>Connect by Bluetooth</button>}
+                {(session.state === "disconnected" || session.state === "error" || stalledBLESessions.includes(session.sessionId)) && <button className="rounded-lg border border-cyan-300 px-2 py-1 text-cyan-100 disabled:opacity-50" disabled={!usbSnapshot.supported || !/^XRP-[0-9a-f]{5}$/i.test(session.deviceName ?? "")} onClick={() => appMgr.emit(EventType.EVENT_BLE_REPAIR_REQUEST, { sessionId: session.sessionId, alias: session.alias })}>Repair connection</button>}
                 {session.state !== "disconnected" && <button className="rounded-lg border px-2 py-1" onClick={() => void run(() => appMgr.disconnectBluetoothIDERobot(session.sessionId), `${session.alias} disconnected.`)}>Disconnect</button>}
                 <button className="rounded-lg border px-2 py-1" onClick={() => { const alias = window.prompt("Robot alias", session.alias); if (alias) { try { appMgr.renameBluetoothIDERobot(session.sessionId, alias); } catch (error) { setStatus(error instanceof Error ? error.message : String(error)); } } }}>Rename</button>
                 <button className="rounded-lg border border-red-400 px-2 py-1 text-red-300" onClick={() => void run(() => appMgr.removeBluetoothIDERobot(session.sessionId), `${session.alias} removed.`)}>Remove</button>
@@ -604,20 +529,7 @@ export default function MultiAgentLabWidget() {
         </div>
       </div>
 
-      {bleRepairDialog && createPortal(<div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/75 p-4" role="presentation">
-        <div role="dialog" aria-modal="true" aria-labelledby="ble-repair-title" className="w-full max-w-md rounded border border-cyan-300 bg-zinc-950 p-5 text-white shadow-2xl" onKeyDown={(event) => { if (event.key === "Escape" && (bleRepairDialog.stage === "ready" || bleRepairDialog.stage === "error")) { setBLERepairDialog(null); setRepairingBLESessionId(null); } }}>
-          <h3 id="ble-repair-title" className="text-base font-semibold">Repair Bluetooth connection</h3>
-          <p className="mt-3 text-sm text-zinc-200">Connection repair will access {bleRepairDialog.alias} over USB, run a clean program, and disable autorun safely. Select the same XRP in the USB port chooser. Its USB cable can stay connected for power.</p>
-          <p className={`mt-4 text-sm ${bleRepairDialog.stage === "error" ? "text-red-300" : bleRepairDialog.stage === "complete" ? "text-green-300" : "text-zinc-200"}`} role="status">{bleRepairDialog.message}</p>
-          <div className="mt-3 h-2 overflow-hidden rounded bg-zinc-700" role="progressbar" aria-valuenow={bleRepairDialog.progress} aria-valuemin={0} aria-valuemax={100} aria-label="Connection repair progress"><div className="h-full bg-cyan-400 transition-all duration-300" style={{ width: `${bleRepairDialog.progress}%` }} /></div>
-          {bleRepairDialog.backupPath && <p className="mt-3 break-all text-xs text-zinc-400">Previous /main.py backed up to {bleRepairDialog.backupPath}.</p>}
-          <div className="mt-5 flex justify-end gap-2 text-sm">
-            {(bleRepairDialog.stage === "ready" || bleRepairDialog.stage === "error") && <button type="button" className="rounded border border-zinc-500 px-3 py-2 text-zinc-100 hover:bg-zinc-800" onClick={() => { setBLERepairDialog(null); setRepairingBLESessionId(null); }}>Cancel</button>}
-            {bleRepairDialog.stage === "ready" && <button type="button" autoFocus className="rounded border border-cyan-300 bg-cyan-600 px-3 py-2 font-semibold text-white hover:bg-cyan-500" onClick={() => repairBLEOverUSB(bleRepairDialog.sessionId)}>Access USB</button>}
-            {bleRepairDialog.stage === "complete" && <button type="button" autoFocus className="rounded border border-green-300 bg-green-600 px-3 py-2 font-semibold text-white hover:bg-green-500" onClick={() => connectRepairedBluetooth(bleRepairDialog.sessionId, bleRepairDialog.alias)}>Exit</button>}
-          </div>
-        </div>
-      </div>, document.body)}
+
 
       {status !== INITIAL_STATUS && <p className="rounded-xl border border-zinc-700 bg-zinc-950 p-2 text-zinc-300">{status}</p>}
 

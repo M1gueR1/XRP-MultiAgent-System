@@ -180,15 +180,17 @@ describe('BluetoothConnection write reliability', () => {
         const connection = new BluetoothConnection({} as ConnectionMgr, { autoReconnect: false });
         Object.assign(connection, { bleDevice: { id: 'repaired-xrp' } });
         const reconnect = vi.spyOn(connection, 'reconnect').mockResolvedValue();
+        const onSelected = vi.fn();
         const requestDevice = vi.fn()
             .mockResolvedValueOnce({ id: 'another-xrp' })
-            .mockResolvedValueOnce({ id: 'repaired-xrp' });
+            .mockResolvedValueOnce({ id: 'repaired-xrp', addEventListener: vi.fn() });
         vi.stubGlobal('navigator', { bluetooth: { requestDevice } });
         try {
-            await expect(connection.reconnectWithDeviceChooser()).rejects.toThrow('same XRP');
+            await expect(connection.reconnectWithDeviceChooser(onSelected)).rejects.toThrow('same XRP');
             expect(reconnect).not.toHaveBeenCalled();
-            await expect(connection.reconnectWithDeviceChooser()).resolves.toBeUndefined();
+            await expect(connection.reconnectWithDeviceChooser(onSelected)).resolves.toBeUndefined();
             expect(reconnect).toHaveBeenCalledWith(true);
+            expect(onSelected).toHaveBeenCalledOnce();
         } finally {
             vi.unstubAllGlobals();
         }
@@ -401,14 +403,26 @@ describe('BluetoothConnection write reliability', () => {
         expect(connection.isConnected()).toBe(true);
     });
 
+    it('interrupts a running program before falling back to the Bluetooth reset', async () => {
+        const connection = new BluetoothConnection({} as ConnectionMgr, { autoReconnect: false });
+        Object.assign(connection, { connectionStates: ConnectionState.Connected });
+        vi.spyOn(connection, 'checkPrompt').mockResolvedValue(false);
+        const write = vi.spyOn(connection, 'writeToDevice').mockImplementation(async () => {
+            Object.assign(connection, { collectedData: '\r\n>>> ' });
+        });
+
+        await expect(connection.getToREPL()).resolves.toBe(true);
+        expect(write).toHaveBeenCalledExactlyOnceWith('\x03\x03\x02\r');
+    });
+
     it('verifies the MicroPython prompt after the stop command reconnects', async () => {
         const connection = new BluetoothConnection({} as ConnectionMgr, { autoReconnect: false });
         const checkPrompt = vi.spyOn(connection, 'checkPrompt')
             .mockResolvedValueOnce(false)
             .mockResolvedValueOnce(false)
             .mockResolvedValueOnce(true);
-        const writeToDevice = vi.spyOn(connection, 'writeToDevice').mockImplementation(async () => {
-            Object.assign(connection, { disconnectGeneration: 1 });
+        const writeToDevice = vi.spyOn(connection, 'writeToDevice').mockImplementation(async (command) => {
+            if (command === '##XRPSTOP##') Object.assign(connection, { disconnectGeneration: 1 });
         });
         Object.assign(connection as unknown as MutableBluetoothConnection, {
             connectionStates: ConnectionState.Connected,

@@ -76,6 +76,7 @@ import powerswitch_beta from '@assets/images/XRP_Controller-Power.jpg';
 import xrpRunSelector from '@assets/images/xrp-run-selector.png';
 import BusyDialog from '@components/dialogs/busydlg';
 import BluetoothConnectionGameDialog from '@components/dialogs/BluetoothConnectionGameDialog';
+import BluetoothRepairDialog from '@components/dialogs/BluetoothRepairDialog';
 import { UAParser } from 'ua-parser-js';
 import backup_restore from '@assets/images/backup_restore.svg';
 import BackupRestoreDlg from '@components/dialogs/backup-restoredlg';
@@ -192,7 +193,7 @@ function NavBar({ layoutref }: NavBarProps) {
                     EditorMgr.getInstance().clearLastFileSaveTime();
                     setConnected(true);
                     syncActiveRunningState();
-                } else if (state === ConnectionState.Disconnected.toString()) {
+                } else if (state === ConnectionState.Disconnected.toString() || state === ConnectionState.Busy.toString()) {
                     setConnected(false);
                     setRunning(false);
                     setXrpId(null);
@@ -1366,46 +1367,18 @@ function NavBar({ layoutref }: NavBarProps) {
                                     return;
                                 }
 
-                                // Save all unsaved editors before running
+                                CommandToXRPMgr.assertSessionProgramPath(session.path);
                                 await EditorMgr.getInstance().saveAllUnsavedEditors(activeTab);
 
-                                // Update the main.js
+                                const commands = CommandToXRPMgr.getInstance();
                                 if (isLogin && session.gpath) {
-                                    // saving the Google drive parent directory to XRP first
-                                    await EditorMgr.getInstance().saveAllFilesInGoogleDriveToXRP(
-                                        session.name,
-                                    );
-
-                                    // if Google Drive, need to save the select tab to XRP first
-                                    // get the file from Google Drive and save it to XRP
-                                    AppMgr.getInstance()
-                                        .driveService.getFileContents(session.gpath || '')
-                                        .then(async (fileContent) => {
-                                            await CommandToXRPMgr.getInstance()
-                                                .uploadFile(
-                                                    session?.path || '',
-                                                    fileContent || '',
-                                                    true,
-                                                )
-                                                .then(async () => {
-                                                    await CommandToXRPMgr.getInstance()
-                                                        .updateMainFile(session.path)
-                                                        .then(async (lines) => {
-                                                            resetRunButtonStates();
-                                                            await CommandToXRPMgr.getInstance().executeLines(
-                                                                lines,
-                                                            );
-                                                        });
-                                                });
-                                        });
-                                } else {
-                                    await CommandToXRPMgr.getInstance()
-                                        .updateMainFile(session.path)
-                                        .then(async (lines) => {
-                                            resetRunButtonStates();
-                                            await CommandToXRPMgr.getInstance().executeLines(lines);
-                                        });
+                                    await EditorMgr.getInstance().saveAllFilesInGoogleDriveToXRP(session.name);
+                                    const content = await AppMgr.getInstance().driveService.getFileContents(session.gpath);
+                                    await commands.uploadFile(session.path, content || '', true);
                                 }
+
+                                resetRunButtonStates();
+                                await commands.runProgram(session.path);
                             }
                         } catch (err) {
                             console.log(err);
@@ -2051,6 +2024,7 @@ function NavBar({ layoutref }: NavBarProps) {
                 {dialogContent}
             </Dialog>
             <BluetoothConnectionGameDialog />
+            <BluetoothRepairDialog />
         </div>
     );
 }

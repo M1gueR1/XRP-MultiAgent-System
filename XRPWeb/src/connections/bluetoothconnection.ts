@@ -21,7 +21,14 @@ export class BluetoothConnection extends Connection {
     private bleDataWriter: BluetoothRemoteGATTCharacteristic | undefined;
 
     // UUIDs for standard NORDIC UART service and characteristics
-    private readonly UART_SERVICE_UUID: string = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+    private static readonly UART_SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+
+    public static requestDevice(): Promise<BluetoothDevice> {
+        return navigator.bluetooth.requestDevice({
+            filters: [{ namePrefix: 'XRP' }],
+            optionalServices: [BluetoothConnection.UART_SERVICE_UUID],
+        });
+    }
     private readonly TX_CHARACTERISTIC_UUID: string = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
     private readonly RX_CHARACTERISTIC_UUID: string = '6e400003-b5a3-f393-e0a9-e50e24dcca9e';
     private readonly DATA_TX_CHARACTERISTIC_UUID: string = '92ae6088-f24d-4360-b1b1-a432a8ed36ff';
@@ -42,6 +49,7 @@ export class BluetoothConnection extends Connection {
     private notificationReader?: BluetoothRemoteGATTCharacteristic;
     private notificationDataReader?: BluetoothRemoteGATTCharacteristic;
     private disconnectListenerDevice?: BluetoothDevice;
+    private readonly onGATTDisconnected = () => { void this.handleGATTDisconnected(); };
     private suppressManagerCallback: boolean = false;
     private disconnectGeneration: number = 0;
     private readonly runtimeDataListeners = new Set<(data: Uint8Array) => void>();
@@ -81,7 +89,9 @@ export class BluetoothConnection extends Connection {
         timeoutMs: number,
     ): Promise<BluetoothRemoteGATTServer> {
         return new Promise((resolve, reject) => {
+            let expired = false;
             const timeoutId = setTimeout(() => {
+                expired = true;
                 reject(new Error('Connection timed out'));
             }, timeoutMs);
 
@@ -89,6 +99,11 @@ export class BluetoothConnection extends Connection {
                 .gatt!.connect()
                 .then((server) => {
                     clearTimeout(timeoutId);
+                    if (expired || this.manualDisconnect) {
+                        server.disconnect();
+                        reject(new Error('Bluetooth connection was cancelled.'));
+                        return;
+                    }
                     resolve(server);
                 })
                 .catch((err) => {
@@ -285,6 +300,7 @@ export class BluetoothConnection extends Connection {
         if (this.disconnectNotified) return;
         this.disconnectNotified = true;
         this.connectionStates = ConnectionState.Disconnected;
+        this.invalidateProgramRun();
         for (const listener of this.runtimeDisconnectedListeners) listener();
         if (this.connLogger && !this.suppressManagerCallback) {
             await this.connMgr?.connectCallback(this.connectionStates, ConnectionType.BLUETOOTH, this);
@@ -341,7 +357,7 @@ export class BluetoothConnection extends Connection {
      * connect - connecting BLE device
      * @returns
      */
-    public async connect(): Promise<void> {
+    public async connect(selectedDevice?: BluetoothDevice): Promise<void> {
         if (!navigator.bluetooth) throw new Error('Web Bluetooth is not available in this browser.');
         if (this.connectionStates === ConnectionState.Busy) return;
 
@@ -350,10 +366,7 @@ export class BluetoothConnection extends Connection {
         this.disconnectNotified = false;
         let gattReady = false;
         try {
-            const device = await navigator.bluetooth.requestDevice({
-                filters: [{ namePrefix: 'XRP' }],
-                optionalServices: [this.UART_SERVICE_UUID],
-            });
+            const device = selectedDevice ?? await BluetoothConnection.requestDevice();
             if (this.connMgr?.isBluetoothDeviceClaimed(device, this)) {
                 throw new Error('That XRP is already connected. Choose a different Bluetooth device.');
             }
@@ -362,7 +375,7 @@ export class BluetoothConnection extends Connection {
             AppMgr.getInstance().emit(EventType.EVENT_SHOWBLUETOOTH_CONNECTING, 'show-bluetooth-connecting');
             if (device.gatt?.connected) device.gatt.disconnect();
             if (!device.gatt) throw new Error('The selected XRP does not expose a Bluetooth GATT server.');
-            const server = await device.gatt.connect();
+            const server = await this.connectWithTimeout(device, 10000);
             if (this.manualDisconnect) {
                 server.disconnect();
                 throw new Error('Bluetooth connection was cancelled.');
@@ -376,6 +389,10 @@ export class BluetoothConnection extends Connection {
             this.reconnectSuccess = true;
             await this.onConnected();
         } catch (error) {
+            if (this.manualDisconnect) {
+                AppMgr.getInstance().emit(EventType.EVENT_HIDE_BLUETOOTH_CONNECTING, 'hide-bluetooth-connecting');
+                return;
+            }
             let connectionError = error;
             if (
                 gattReady &&
@@ -414,7 +431,8 @@ export class BluetoothConnection extends Connection {
                 );
             }
             this.connectionStates = ConnectionState.Disconnected;
-            this.manualDisconnect = true;
+            this.disconnectListenerDevice?.removeEventListener?.('gattserverdisconnected', this.onGATTDisconnected);
+            this.disconnectListenerDevice = undefined;
             if (this.bleDevice?.gatt?.connected) this.bleDevice.gatt.disconnect();
             AppMgr.getInstance().emit(EventType.EVENT_HIDE_BLUETOOTH_CONNECTING, 'hide-bluetooth-connecting');
             throw new Error(`BLE connection failed: ${connectionError instanceof Error ? connectionError.message : String(connectionError)}`);
@@ -424,6 +442,7 @@ export class BluetoothConnection extends Connection {
     public async disconnect(): Promise<void> {
         this.manualDisconnect = true;
         this.connectionStates = ConnectionState.Disconnected;
+        this.invalidateProgramRun();
         if (this.bleDevice?.gatt?.connected) this.bleDevice.gatt.disconnect();
         const stopNotifications = Promise.allSettled([
             Promise.resolve().then(() => this.bleReader?.stopNotifications()),
@@ -444,18 +463,17 @@ export class BluetoothConnection extends Connection {
         await this.onDisconnected();
     }
 
-    public async reconnectWithDeviceChooser(): Promise<void> {
+    public async reconnectWithDeviceChooser(onSelected: () => void): Promise<void> {
         if (!navigator.bluetooth || !this.bleDevice) {
             throw new Error('The Bluetooth XRP is no longer available.');
         }
-        const selected = await navigator.bluetooth.requestDevice({
-            filters: [{ namePrefix: 'XRP' }],
-            optionalServices: [this.UART_SERVICE_UUID],
-        });
+        const selected = await BluetoothConnection.requestDevice();
         if (selected.id !== this.bleDevice.id) {
             throw new Error('Select the same XRP that was repaired over USB.');
         }
         this.bleDevice = selected;
+        this.attachDisconnectListener(selected);
+        onSelected();
         await this.reconnect(true);
     }
 
@@ -547,7 +565,7 @@ export class BluetoothConnection extends Connection {
     }
 
     private async discoverCharacteristics(server: BluetoothRemoteGATTServer): Promise<void> {
-        this.btService = await server.getPrimaryService(this.UART_SERVICE_UUID);
+        this.btService = await server.getPrimaryService(BluetoothConnection.UART_SERVICE_UUID);
         this.bleWriter = await this.btService.getCharacteristic(this.TX_CHARACTERISTIC_UUID);
         this.bleReader = await this.btService.getCharacteristic(this.RX_CHARACTERISTIC_UUID);
         this.bleDataWriter = undefined;
@@ -575,10 +593,9 @@ export class BluetoothConnection extends Connection {
 
     private attachDisconnectListener(device: BluetoothDevice): void {
         if (this.disconnectListenerDevice === device) return;
+        this.disconnectListenerDevice?.removeEventListener?.('gattserverdisconnected', this.onGATTDisconnected);
         this.disconnectListenerDevice = device;
-        device.addEventListener('gattserverdisconnected', () => {
-            void this.handleGATTDisconnected();
-        });
+        device.addEventListener('gattserverdisconnected', this.onGATTDisconnected);
     }
 
     public getDevice(): BluetoothDevice | undefined {
@@ -894,6 +911,10 @@ export class BluetoothConnection extends Connection {
         );
     }
 
+    public wasManuallyDisconnected(): boolean {
+        return this.manualDisconnect;
+    }
+
     public async getToREPL():Promise<boolean>{
         this.connLogger.info("BLE getToREPL")
         if(await this.checkPrompt()){
@@ -901,7 +922,10 @@ export class BluetoothConnection extends Connection {
             return true;
         }
 
-        if(!this.reconnectSuccess){
+        if (this.manualDisconnect) return false;
+        if (await this.interruptToPrompt()) return true;
+
+        if (this.manualDisconnect || !this.reconnectSuccess) {
             //this.connLogger.info("BLE getToREPL: leaving nothing done");
             return false;
         }
@@ -912,11 +936,11 @@ export class BluetoothConnection extends Connection {
         try {
             await this.writeToDevice(this.BLE_STOP_MSG);
             const deadline = Date.now() + 15000;
-            while (Date.now() < deadline) {
+            while (Date.now() < deadline && !this.manualDisconnect) {
                 if (this.disconnectGeneration > startingDisconnectGeneration &&
                     this.connectionStates === ConnectionState.Connected &&
                     this.bleDevice?.gatt?.connected) {
-                    if (await this.checkPrompt()) return true;
+                    if (await this.checkPrompt() || (!this.manualDisconnect && await this.interruptToPrompt())) return true;
                     await new Promise((resolve) => setTimeout(resolve, 250));
                 }
                 await new Promise((resolve) => setTimeout(resolve, 50));

@@ -177,7 +177,7 @@ function XRPShell() {
                     listenerRef.current = instance?.onData((data) => {
                         const activeConn: Connection | null = appMgr.getConnection();
                         if (activeConn) {
-                            if (activeConn.isBusy()) {
+                            if (activeConn.isBusy() || !appMgr.isActiveIDERobotReady()) {
                                 return;
                             }
                             activeConn.writeToDevice(data);

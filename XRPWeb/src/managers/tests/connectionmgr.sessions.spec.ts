@@ -1,5 +1,7 @@
-import type ConnectionMgr from '@/managers/connectionmgr';
+import ConnectionMgr from '@/managers/connectionmgr';
 import { describe, expect, it, vi } from 'vitest';
+import { ConnectionState } from '@/connections/connection';
+import { EventType } from '@/managers/appmgr';
 
 function deferred() {
     let resolve!: () => void;
@@ -22,11 +24,7 @@ describe('ConnectionMgr session-bound runs', () => {
             prepareForRun: vi.fn(async () => { order.push(`prepare-${alias}`); }),
             uploadFile: vi.fn(async () => { order.push(`upload-${alias}`); }),
             verifyUploadedFiles: vi.fn(async () => { order.push(`verify-${alias}`); }),
-            updateMainFile: vi.fn(async () => {
-                order.push(`main-${alias}`);
-                return `print("${alias}")`;
-            }),
-            executeLines: vi.fn(async () => { order.push(`execute-${alias}`); }),
+            runProgram: vi.fn(async () => { order.push(`execute-${alias}`); }),
         });
         const connection = { isConnected: () => true };
         const firstCommands = makeCommands('a');
@@ -50,7 +48,7 @@ describe('ConnectionMgr session-bound runs', () => {
             commands: secondCommands,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             appMgr: { emit: vi.fn() },
@@ -75,10 +73,8 @@ describe('ConnectionMgr session-bound runs', () => {
             'prepare-b',
             'upload-a',
             'verify-a',
-            'main-a',
             'upload-b',
             'verify-b',
-            'main-b',
             'execute-a',
             'execute-b',
         ]);
@@ -90,8 +86,7 @@ describe('ConnectionMgr session-bound runs', () => {
             prepareForRun: vi.fn(async () => undefined),
             uploadFile: vi.fn(async () => undefined),
             verifyUploadedFiles: vi.fn(async () => undefined),
-            updateMainFile: vi.fn(async () => 'print("launch")'),
-            executeLines: vi.fn(async () => undefined),
+            runProgram: vi.fn(async () => undefined),
         });
         const connection = { isConnected: () => true };
         const firstCommands = makeCommands();
@@ -115,7 +110,7 @@ describe('ConnectionMgr session-bound runs', () => {
             commands: secondCommands,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             appMgr: { emit: vi.fn() },
@@ -155,11 +150,7 @@ describe('ConnectionMgr session-bound runs', () => {
                 return Array.from(new TextEncoder().encode(`print("${alias}")`));
             }),
             uploadFile: vi.fn(async () => { order.push(`upload-${alias}`); }),
-            updateMainFile: vi.fn(async (path: string) => {
-                order.push(`main-${alias}:${path}`);
-                return `print("${alias}")`;
-            }),
-            executeLines: vi.fn(async () => { order.push(`execute-${alias}`); }),
+            runProgram: vi.fn(async () => { order.push(`execute-${alias}`); }),
         });
         const connection = { isConnected: () => true };
         const firstCommands = makeCommands('a');
@@ -193,7 +184,7 @@ describe('ConnectionMgr session-bound runs', () => {
             commands: secondCommands,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             appMgr: { emit: vi.fn() },
@@ -214,13 +205,13 @@ describe('ConnectionMgr session-bound runs', () => {
 
         expect(firstCommands.uploadFile).not.toHaveBeenCalled();
         expect(secondCommands.uploadFile).not.toHaveBeenCalled();
+        expect(firstCommands.runProgram).toHaveBeenCalledWith('/a.py', expect.anything());
+        expect(secondCommands.runProgram).toHaveBeenCalledWith('/b.blocks', expect.anything());
         expect(order).toEqual([
             'prepare-a',
             'prepare-b',
             'read-a',
             'read-b',
-            'main-a:/a.py',
-            'main-b:/b.blocks',
             'execute-a',
             'execute-b',
         ]);
@@ -264,7 +255,7 @@ describe('ConnectionMgr session-bound runs', () => {
             teamTransportConfigured: false,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             appMgr: { emit: vi.fn() },
@@ -290,7 +281,7 @@ describe('ConnectionMgr session-bound runs', () => {
             initializationPromise: undefined as Promise<void> | undefined,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             performBLESessionInitialization: performInitialization,
@@ -316,7 +307,7 @@ describe('ConnectionMgr session-bound runs', () => {
             .mockImplementationOnce(() => firstInitialization.promise)
             .mockResolvedValueOnce(undefined);
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             performBLESessionInitialization: performInitialization,
@@ -337,6 +328,80 @@ describe('ConnectionMgr session-bound runs', () => {
         expect(performInitialization).toHaveBeenCalledTimes(2);
     });
 
+    it('publishes the BLE filesystem only after initialization releases the console', async () => {
+        const plugins = deferred();
+        const emit = vi.fn();
+        const record = {
+            state: 'connecting',
+            commands: { copyHardwareStateFrom: vi.fn() },
+            filesystemCache: '[{"name":"demo.py"}]',
+            checkedStartupLauncher: true,
+            connection: {
+                isConnected: () => true,
+                wasManuallyDisconnected: () => false,
+                getDeviceName: () => 'XRP-724e7',
+                getBrowserDeviceId: () => 'ble-device',
+                getToREPL: vi.fn(async () => true),
+                checkPrompt: vi.fn(async () => true),
+            },
+        };
+        const refresh = vi.fn(async () => undefined);
+        const manager = Object.assign(Object.create(ConnectionMgr.prototype), {
+            appMgr: { emit },
+            activateBLERecord: vi.fn(),
+            emitBLEFleet: vi.fn(),
+            refreshFilesystemForRecord: refresh,
+            updateBluetoothPreloadState: vi.fn(),
+            cmdToXRPMgr: { clearIsRunning: vi.fn(), checkIfNeedUpdate: vi.fn() },
+            pluginMgr: { pluginCheck: () => plugins.promise },
+            IDSet: vi.fn(),
+        }) as { performBLESessionInitialization: (record: unknown) => Promise<void> };
+        const initialization = manager.performBLESessionInitialization(record);
+        await vi.waitFor(() => expect(refresh).toHaveBeenCalledWith(record, false));
+        expect(emit).not.toHaveBeenCalledWith(EventType.EVENT_CONNECTION_STATUS, ConnectionState.Connected.toString());
+        expect(emit).not.toHaveBeenCalledWith(EventType.EVENT_FILESYS, record.filesystemCache);
+        plugins.resolve();
+        await initialization;
+        expect(record.state).toBe('connected');
+        expect(emit).toHaveBeenCalledWith(EventType.EVENT_CONNECTION_STATUS, ConnectionState.Connected.toString());
+        expect(emit).toHaveBeenCalledWith(EventType.EVENT_FILESYS, record.filesystemCache);
+    });
+
+    it('migrates a recognized launch file once after confirmation', async () => {
+        const digest = 'a'.repeat(64);
+        const executeRawUtility = vi.fn(async (_script: string) => [
+            'BOOT_SAFETY:STATUS=OK',
+            'BOOT_SAFETY:MAIN_IS_SAFE=1',
+            `BOOT_SAFETY:LEGACY_LAUNCHER=${digest}`,
+            'BOOT_SAFETY:BACKUP_PATH=/main_autorun_backup.py',
+            'BOOT_SAFETY:SCRIPT_DONE',
+        ]);
+        const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+        const emit = vi.fn();
+        const record = {
+            alias: 'XRP A',
+            sessionId: 'ble-a',
+            connection: { isConnected: () => true },
+            commands: { executeRawUtility },
+        };
+        const manager = Object.assign(Object.create(ConnectionMgr.prototype), {
+            appMgr: { emit },
+        }) as { migrateBluetoothStartup: (record: unknown) => Promise<void> };
+        try {
+            await manager.migrateBluetoothStartup(record);
+            await manager.migrateBluetoothStartup(record);
+            expect(confirm).toHaveBeenCalledOnce();
+            expect(executeRawUtility).toHaveBeenCalledTimes(2);
+            expect(executeRawUtility.mock.calls[1][0]).toContain(`!= "${digest}"`);
+            expect(emit).toHaveBeenCalledWith(EventType.EVENT_BLE_STARTUP_STATUS, {
+                sessionId: 'ble-a',
+                message: expect.stringContaining('/main_autorun_backup.py'),
+            });
+        } finally {
+            confirm.mockRestore();
+        }
+    });
+
     it('forces a BLE channel refresh when reconnecting an errored IDE session', async () => {
         const reconnect = vi.fn(async () => undefined);
         const initializeBLESession = vi.fn(async () => undefined);
@@ -348,7 +413,7 @@ describe('ConnectionMgr session-bound runs', () => {
             connection: { isConnected: () => true, reconnect },
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             appMgr: { emit: vi.fn() },
@@ -371,7 +436,7 @@ describe('ConnectionMgr session-bound runs', () => {
             connection: { disconnect: vi.fn(async () => { order.push('disconnect'); }) },
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             bleSessions: new Map([[record.sessionId, record]]),
@@ -402,7 +467,7 @@ describe('ConnectionMgr session-bound runs', () => {
             connection: { isConnected: () => false },
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             usbSessions: new Map([[usb.sessionId, usb]]),
@@ -432,6 +497,7 @@ describe('ConnectionMgr session-bound runs', () => {
             order.push('safe-boot');
             return [
                 'BOOT_SAFETY:STATUS=OK',
+                'BOOT_SAFETY:MAIN_IS_SAFE=1',
                 'BOOT_SAFETY:BACKUP_PATH=/main_autorun_backup.py',
                 'BOOT_SAFETY:SCRIPT_DONE',
             ];
@@ -459,7 +525,7 @@ describe('ConnectionMgr session-bound runs', () => {
             connection: { isConnected: () => false },
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             usbSessions: new Map([[usb.sessionId, usb]]),
@@ -505,7 +571,7 @@ describe('ConnectionMgr session-bound runs', () => {
         };
         const emit = vi.fn();
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             appMgr: { emit },
@@ -548,7 +614,7 @@ describe('ConnectionMgr session-bound runs', () => {
             multiAgentLibraryInstalled: true,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             usbSessions: new Map([[first.sessionId, first]]),
@@ -588,7 +654,7 @@ describe('ConnectionMgr session-bound runs', () => {
             runtimeState: 'idle',
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             usbSessions: new Map(),
@@ -638,7 +704,7 @@ describe('ConnectionMgr session-bound runs', () => {
         };
 
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             usbSessions: new Map([
@@ -706,7 +772,7 @@ describe('ConnectionMgr session-bound runs', () => {
         };
 
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             usbSessions: new Map([
@@ -735,16 +801,14 @@ describe('ConnectionMgr session-bound runs', () => {
             BUSY: false,
             uploadFile: vi.fn(() => upload.promise),
             verifyUploadedFiles: vi.fn(async () => undefined),
-            updateMainFile: vi.fn(async () => 'print("receiver")'),
-            executeLines: vi.fn(async () => undefined),
+            runProgram: vi.fn(async () => undefined),
             getOnBoardFSTree: vi.fn(async () => '{}'),
         };
         const secondCommands = {
             BUSY: false,
             uploadFile: vi.fn(async () => undefined),
             verifyUploadedFiles: vi.fn(async () => undefined),
-            updateMainFile: vi.fn(async () => 'print("sender")'),
-            executeLines: vi.fn(async () => undefined),
+            runProgram: vi.fn(async () => undefined),
             getOnBoardFSTree: vi.fn(async () => '{}'),
         };
         const connected = { isConnected: () => true };
@@ -767,7 +831,7 @@ describe('ConnectionMgr session-bound runs', () => {
             commands: secondCommands,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             appMgr: { emit: vi.fn() },
@@ -801,9 +865,9 @@ describe('ConnectionMgr session-bound runs', () => {
         await run;
 
         expect(firstCommands.uploadFile).toHaveBeenCalledOnce();
-        expect(firstCommands.executeLines).toHaveBeenCalledOnce();
+        expect(firstCommands.runProgram).toHaveBeenCalledOnce();
         expect(secondCommands.uploadFile).toHaveBeenCalledOnce();
-        expect(secondCommands.executeLines).toHaveBeenCalledOnce();
+        expect(secondCommands.runProgram).toHaveBeenCalledOnce();
         expect(first.runtimeState).toBe('idle');
         expect(second.runtimeState).toBe('idle');
     });
@@ -813,8 +877,7 @@ describe('ConnectionMgr session-bound runs', () => {
             BUSY: false,
             uploadFile: vi.fn(async () => undefined),
             verifyUploadedFiles: vi.fn(async () => undefined),
-            updateMainFile: vi.fn(async () => 'print("sender")'),
-            executeLines: vi.fn(async () => undefined),
+            runProgram: vi.fn(async () => undefined),
             getOnBoardFSTree: vi.fn(async () => '{}'),
         };
         const connection = { isConnected: () => true };
@@ -831,7 +894,7 @@ describe('ConnectionMgr session-bound runs', () => {
             multiAgentLibraryInstalled: true,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             appMgr: { emit: vi.fn() },
@@ -859,21 +922,17 @@ describe('ConnectionMgr session-bound runs', () => {
             path: '/sender.py',
             byteLength: new TextEncoder().encode(uploadedContent).length,
         }]);
-        expect(commands.executeLines).toHaveBeenCalledOnce();
+        expect(commands.runProgram).toHaveBeenCalledOnce();
         expect(bluetooth.runtimeState).toBe('idle');
     });
 
-    it('starts the team handshake only after BLE uploads and main preparation finish', async () => {
+    it('starts the team handshake only after BLE uploads finish', async () => {
         const order: string[] = [];
         const commands = {
             BUSY: false,
             uploadFile: vi.fn(async () => { order.push('upload'); }),
             verifyUploadedFiles: vi.fn(async () => { order.push('verify'); }),
-            updateMainFile: vi.fn(async () => {
-                order.push('main');
-                return 'print("receiver")';
-            }),
-            executeLines: vi.fn(async () => { order.push('execute'); }),
+            runProgram: vi.fn(async () => { order.push('execute'); }),
         };
         const bluetooth = {
             sessionId: 'ble-b',
@@ -892,7 +951,7 @@ describe('ConnectionMgr session-bound runs', () => {
         const prepareFiles = vi.fn(async () => { order.push('team-files'); });
         const prepareRuntime = vi.fn(async () => { order.push('team-runtime'); });
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             appMgr: { emit: vi.fn() },
@@ -915,7 +974,6 @@ describe('ConnectionMgr session-bound runs', () => {
             'team-files',
             'upload',
             'verify',
-            'main',
             'team-runtime',
             'execute',
         ]);
@@ -944,7 +1002,7 @@ describe('ConnectionMgr session-bound runs', () => {
             teamTransportConfigured: true,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             appMgr: { emit: vi.fn() },
@@ -990,7 +1048,7 @@ describe('ConnectionMgr session-bound runs', () => {
             teamTransportConfigured: false,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             usbSessions: new Map(),
@@ -1039,7 +1097,7 @@ describe('ConnectionMgr session-bound runs', () => {
             teamTransportConfigured: false,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             usbSessions: new Map(),
@@ -1072,8 +1130,7 @@ describe('ConnectionMgr session-bound runs', () => {
             verifyUploadedFiles: vi.fn()
                 .mockRejectedValueOnce(new Error('bundle manifest missing'))
                 .mockResolvedValue(undefined),
-            updateMainFile: vi.fn(async () => ''),
-            executeLines: vi.fn(async () => undefined),
+            runProgram: vi.fn(async () => undefined),
         };
         const usb = {
             sessionId: 'usb-preload',
@@ -1092,7 +1149,7 @@ describe('ConnectionMgr session-bound runs', () => {
             teamTransportConfigured: false,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             appMgr: { emit: vi.fn() },
@@ -1114,8 +1171,7 @@ describe('ConnectionMgr session-bound runs', () => {
             'XRP_MULTI_AGENT_BLUETOOTH_PRELOADED_V1\n',
             false,
         );
-        expect(commands.updateMainFile).not.toHaveBeenCalled();
-        expect(commands.executeLines).not.toHaveBeenCalled();
+        expect(commands.runProgram).not.toHaveBeenCalled();
         expect(usb.multiAgentLibraryInstalled).toBe(true);
         expect(usb.teamTransportConfigured).toBe(true);
         expect((usb as typeof usb & { bluetoothContextPreloaded?: boolean }).bluetoothContextPreloaded).toBe(true);
@@ -1155,7 +1211,7 @@ describe('ConnectionMgr session-bound runs', () => {
             bluetoothContextPreloaded: false,
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             usbSessions: new Map(),
@@ -1198,7 +1254,7 @@ describe('ConnectionMgr session-bound runs', () => {
             teamTransportMode: 'usb',
         };
         const manager = Object.create(
-            (await import('@/managers/connectionmgr')).default.prototype,
+            ConnectionMgr.prototype,
         ) as ConnectionMgr & Record<string, unknown>;
         Object.assign(manager, {
             appMgr: { emit: vi.fn() },

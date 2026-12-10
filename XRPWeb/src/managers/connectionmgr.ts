@@ -3,7 +3,7 @@ import { ConnectionCMD, ConnectionType } from '@/utils/types';
 import Connection, { ConnectionState } from '@/connections/connection';
 import { USBConnection } from '@/connections/usbconnection';
 import { BluetoothConnection } from '@/connections/bluetoothconnection';
-import { createBootSafetyClient } from '@/components/dashboard/bootSafety/bootSafetyService';
+import { createBootSafetyClient, findLegacyLauncher } from '@/components/dashboard/bootSafety/bootSafetyService';
 import type {
     USBRobotFleetSnapshot,
     USBRobotSessionSnapshot,
@@ -80,6 +80,7 @@ interface BLERobotSessionRecord {
     teamTransportMode?: TeamTransportMode;
     bluetoothContextPreloaded: boolean;
     initializationPromise?: Promise<void>;
+    checkedStartupLauncher?: boolean;
 }
 
 type IDERobotSessionRecord = USBRobotSessionRecord | BLERobotSessionRecord;
@@ -132,7 +133,6 @@ export default class ConnectionMgr {
         this.connections[ConnectionType.USB] = new USBConnection(this, { manualOnly: true });
         this.cmdToXRPMgr.setConnection(this.connections[ConnectionType.USB]);
         this.activeConnection = this.connections[ConnectionType.USB];
-        this.connections[ConnectionType.BLUETOOTH] = new BluetoothConnection(this);
 
         this.appMgr.on(EventType.EVENT_CONNECTION, (subType: string) => {
             switch (subType) {
@@ -140,7 +140,11 @@ export default class ConnectionMgr {
                     void this.connections[ConnectionType.USB].connect();
                     break;
                 case ConnectionCMD.CONNECT_BLUETOOTH:
-                    void this.connections[ConnectionType.BLUETOOTH].connect();
+                    void this.addBluetoothRobot(true).catch((error: unknown) => {
+                        if (!(error instanceof DOMException && error.name === 'NotFoundError')) {
+                            this.appMgr.emit(EventType.EVENT_ALERT, error instanceof Error ? error.message : String(error));
+                        }
+                    });
                     break;
             }
         });
@@ -182,7 +186,7 @@ export default class ConnectionMgr {
         if (!record.connection.isConnected()) {
             throw new Error(`${record.alias} is disconnected.`);
         }
-        if (this.switchingUSBSession) {
+        if (this.switchingUSBSession || this.getActiveRobotRecord()?.state === 'initializing') {
             throw new Error('The active XRP is busy. Wait before changing robots.');
         }
         if (sessionId === this.activeUSBSessionId && this.activeConnection === record.connection) {
@@ -326,7 +330,7 @@ export default class ConnectionMgr {
         );
     }
 
-    public async addBluetoothRobot(): Promise<void> {
+    public async addBluetoothRobot(reportSelectedErrorsInGame = false): Promise<void> {
         if (!navigator.bluetooth) {
             throw new Error('Web Bluetooth is not available. Use Chrome or Edge on localhost or HTTPS.');
         }
@@ -334,25 +338,41 @@ export default class ConnectionMgr {
             throw new Error('The active XRP is busy. Wait for the current operation to finish.');
         }
 
+        const device = await BluetoothConnection.requestDevice();
+        const previous = [...this.bleSessions.values()].find((record) => record.connection.getDevice()?.id === device.id);
+        if (previous) {
+            if (previous.state === 'connected' || previous.initializationPromise) {
+                throw new Error('That XRP is already connected or initializing.');
+            }
+            try {
+                await this.reconnectBluetoothRobot(previous.sessionId);
+            } catch (error) {
+                if (!reportSelectedErrorsInGame) throw error;
+            }
+            return;
+        }
+
         const connection = new BluetoothConnection(this, { autoReconnect: true });
+        const connecting = connection.connect(device);
+        const record = this.ensureBLESession(connection);
+        this.emitBLEFleet();
         try {
-            await connection.connect();
-            if (!connection.isConnected()) throw new Error('No Bluetooth XRP was selected.');
+            await connecting;
         } catch (error) {
-            if (connection.getDevice()) {
-                const record = this.ensureBLESession(connection);
+            if (!connection.wasManuallyDisconnected()) {
                 record.state = 'error';
                 record.error = error instanceof Error ? error.message : String(error);
                 this.emitBLEFleet();
             }
-            throw error;
+            if (!reportSelectedErrorsInGame) throw error;
         }
     }
 
     public async selectBluetoothRobot(sessionId: string): Promise<void> {
         const record = this.requireBLESession(sessionId);
         if (!record.connection.isConnected()) throw new Error(`${record.alias} is disconnected.`);
-        if (this.switchingBLESession) {
+        if (record.state !== 'connected' || this.switchingBLESession || this.cmdToXRPMgr.BUSY ||
+            this.getActiveRobotRecord()?.state === 'initializing') {
             throw new Error('The active XRP is busy. Wait before changing robots.');
         }
 
@@ -375,6 +395,7 @@ export default class ConnectionMgr {
 
     public async reconnectBluetoothRobot(sessionId: string): Promise<void> {
         const record = this.requireBLESession(sessionId);
+        record.initialized = false;
         record.state = 'connecting';
         record.error = undefined;
         this.emitBLEFleet();
@@ -393,16 +414,22 @@ export default class ConnectionMgr {
 
     public async reconnectBluetoothRobotWithChooser(sessionId: string): Promise<void> {
         const record = this.requireBLESession(sessionId);
-        record.state = 'connecting';
         record.error = undefined;
         record.initialized = false;
-        this.emitBLEFleet();
         try {
-            await record.connection.reconnectWithDeviceChooser();
+            await record.connection.reconnectWithDeviceChooser(() => {
+                record.state = 'connecting';
+                this.emitBLEFleet();
+            });
             if (this.requireBLESession(sessionId).state !== 'connected') {
                 throw new Error(`The IDE did not finish initializing ${record.alias}.`);
             }
         } catch (error) {
+            if (error instanceof DOMException && error.name === 'NotFoundError') {
+                record.state = 'disconnected';
+                this.emitBLEFleet();
+                return;
+            }
             record.state = 'error';
             record.error = error instanceof Error ? error.message : String(error);
             this.emitBLEFleet();
@@ -483,25 +510,24 @@ export default class ConnectionMgr {
             () => usb.connection.isConnected(),
         );
         const report = await bootSafety.disableAutorun();
+        if (report.mainIsSafe !== true) throw new Error('The XRP did not confirm safe startup.');
         const backupPath = report.backupPath;
-        let resetError: unknown;
+        bluetooth.initialized = false;
+        bluetooth.checkedStartupLauncher = true;
         try {
             onProgress(85, 'Resetting the XRP and closing the USB session...');
             try {
                 await usb.connection.writeToDevice('import machine; machine.reset()\r');
-            } catch (error) {
-                resetError = error;
+                await new Promise((resolve) => setTimeout(resolve, 250));
+            } finally {
+                await usb.connection.disconnect();
             }
-            await new Promise((resolve) => setTimeout(resolve, 250));
-            await usb.connection.disconnect();
             await new Promise((resolve) => setTimeout(resolve, 1200));
-            bluetooth.initialized = false;
             onProgress(100, 'Connection restored. Ready to select the XRP over Bluetooth.');
             return backupPath;
         } catch (error) {
             const detail = error instanceof Error ? error.message : String(error);
-            const resetDetail = resetError instanceof Error ? ` Automatic reset may have failed: ${resetError.message}.` : '';
-            throw new Error(`Safe boot was written${backupPath ? ` (backup: ${backupPath})` : ''}, but USB cleanup failed: ${detail}.${resetDetail}`);
+            throw new Error(`Safe startup is installed${backupPath ? ` (backup: ${backupPath})` : ''}, but reset or USB cleanup failed: ${detail}`);
         }
     }
 
@@ -582,6 +608,11 @@ export default class ConnectionMgr {
 
     public getActiveRobotSessionId(): string | null {
         return this.activeUSBSessionId ?? this.activeBLESessionId;
+    }
+
+    public isActiveIDERobotReady(): boolean {
+        const record = this.getActiveRobotRecord();
+        return record?.state === 'connected' && record.connection.isConnected();
     }
 
     public getActiveRobotRuntimeState(): IDERobotRuntimeState {
@@ -681,7 +712,8 @@ export default class ConnectionMgr {
                 transport: 'usb',
             }));
         const bluetooth = [...this.bleSessions.values()]
-            .filter((record) => record.connection.isConnected() && (!requested || requested.has(record.sessionId)))
+            .filter((record) => record.state === 'connected' && record.connection.isConnected() &&
+                (!requested || requested.has(record.sessionId)))
             .map((record): IDERobotTargetSnapshot => ({
                 sessionId: record.sessionId,
                 alias: record.alias,
@@ -714,6 +746,7 @@ export default class ConnectionMgr {
         path: string,
         content: string,
     ): Promise<void> {
+        CommandToXRPMgr.assertSessionProgramPath(path);
         const targets = this.resolveCommandTargets(sessionIds);
         const records = targets.flatMap(({ sessionId }) => {
             const record = this.getRobotRecord(sessionId);
@@ -738,11 +771,6 @@ export default class ConnectionMgr {
                 phase = 'checking the team communication library';
                 await this.prepareTeamCommunication(sessionIds);
             }
-            const executionPlans: Array<{
-                sessionId: string;
-                commands: CommandToXRPMgr;
-                lines: string;
-            }> = [];
             for (const { sessionId, commands } of targets) {
                 const record = this.getRobotRecord(sessionId);
                 const alias = record?.alias ?? sessionId;
@@ -756,26 +784,17 @@ export default class ConnectionMgr {
                     path,
                     byteLength: programByteLength,
                 }]);
-                phase =
-                    targets.length > 1
-                        ? `preparing the launch file on ${alias}`
-                        : "preparing the XRP launch file";
-                executionPlans.push({
-                    sessionId,
-                    commands,
-                    lines: await commands.updateMainFile(path, false),
-                });
             }
             if (usesTeamCommunication) {
                 phase = 'starting the team coordinator';
                 await this.prepareTeamRuntime(sessionIds);
             }
             phase = `executing ${path}`;
-            await Promise.all(executionPlans.map(async ({ sessionId, commands, lines }) => {
+            await Promise.all(targets.map(async ({ sessionId, commands }) => {
                 const record = this.getRobotRecord(sessionId);
                 if (record) this.setRobotRuntimeState(record, 'running');
                 try {
-                    await commands.executeLines(lines, { refreshFilesystem: false, emitProgramExecuted: false });
+                    await commands.runProgram(path, { refreshFilesystem: false, emitProgramExecuted: false });
                 } finally {
                     if (record) this.setRobotRuntimeState(record, 'idle');
                 }
@@ -838,33 +857,17 @@ export default class ConnectionMgr {
                 await this.prepareTeamCommunication(normalizedRequests.map((request) => request.sessionId));
             }
 
-            const executionPlans: Array<{
-                sessionId: string;
-                commands: CommandToXRPMgr;
-                lines: string;
-            }> = [];
-            for (const { sessionId, commands } of targets) {
-                const path = pathBySessionId.get(sessionId)!;
-                const record = this.getRobotRecord(sessionId);
-                phase = `preparing ${path} on ${record?.alias ?? sessionId}`;
-                executionPlans.push({
-                    sessionId,
-                    commands,
-                    lines: await commands.updateMainFile(path, false),
-                });
-            }
-
             if (usesTeamCommunication) {
                 phase = 'starting the team coordinator';
                 await this.prepareTeamRuntime(normalizedRequests.map((request) => request.sessionId));
             }
 
             phase = 'executing preferred programs';
-            await Promise.all(executionPlans.map(async ({ sessionId, commands, lines }) => {
+            await Promise.all(targets.map(async ({ sessionId, commands }) => {
                 const record = this.getRobotRecord(sessionId);
                 if (record) this.setRobotRuntimeState(record, 'running');
                 try {
-                    await commands.executeLines(lines, { refreshFilesystem: false, emitProgramExecuted: false });
+                    await commands.runProgram(pathBySessionId.get(sessionId)!, { refreshFilesystem: false, emitProgramExecuted: false });
                 } finally {
                     if (record) this.setRobotRuntimeState(record, 'idle');
                 }
@@ -929,7 +932,9 @@ export default class ConnectionMgr {
             }
             const bluetooth = this.bleSessions.get(sessionId);
             if (bluetooth) {
-                if (requireConnected && !bluetooth.connection.isConnected()) throw new Error(`${bluetooth.alias} is disconnected.`);
+                if (requireConnected && (!bluetooth.connection.isConnected() || bluetooth.state !== 'connected')) {
+                    throw new Error(`${bluetooth.alias} Bluetooth IDE is not ready.`);
+                }
                 if (bluetooth.commands.BUSY) {
                     throw new Error(`${bluetooth.alias} is busy. Wait for its current IDE operation to finish.`);
                 }
@@ -1112,12 +1117,11 @@ export default class ConnectionMgr {
             return;
         }
 
-        const bluetooth = source instanceof BluetoothConnection
-            ? source
-            : this.connections[ConnectionType.BLUETOOTH] as BluetoothConnection;
+        if (!(source instanceof BluetoothConnection)) return;
+        const bluetooth = source;
         const record = this.ensureBLESession(bluetooth);
         if (state === ConnectionState.Connected) {
-            const shouldResume = record.resumeActive && !this.activeConnection;
+            const shouldResume = record.resumeActive && (!this.activeConnection || this.activeConnection === bluetooth);
             if (!record.initialized || shouldResume || !this.activeConnection) {
                 await this.initializeBLESession(record);
             } else {
@@ -1138,6 +1142,7 @@ export default class ConnectionMgr {
                 return;
             }
             record.state = 'disconnected';
+            record.initialized = false;
             record.resumeActive = wasActive;
             record.connection.setIDEActive(false);
             if (wasActive) {
@@ -1170,24 +1175,27 @@ export default class ConnectionMgr {
     }
 
     private async performBLESessionInitialization(record: BLERobotSessionRecord): Promise<void> {
+        if (!record.connection.isConnected() || record.connection.wasManuallyDisconnected()) return;
         record.state = 'initializing';
         record.error = undefined;
         record.deviceName = record.connection.getDeviceName();
         record.browserDeviceId = record.connection.getBrowserDeviceId();
         this.activateBLERecord(record);
+        this.appMgr.emit(EventType.EVENT_CONNECTION_STATUS, ConnectionState.Busy.toString());
+        this.appMgr.emit(EventType.EVENT_FILESYS, '{}');
         this.emitBLEFleet();
 
         let phase = 'entering the MicroPython REPL';
         try {
             if (!(await record.connection.getToREPL())) {
-                throw new Error('The XRP did not enter the Bluetooth MicroPython REPL. Reset it and try again.');
+                throw new Error('The XRP did not return to the MicroPython console. Use Repair connection to continue over USB.');
             }
-            this.appMgr.emit(EventType.EVENT_CONNECTION_STATUS, ConnectionState.Connected.toString());
+            phase = 'checking the startup file';
+            await this.migrateBluetoothStartup(record);
+            if (record.connection.wasManuallyDisconnected()) return;
             phase = 'reading the XRP filesystem';
-            await this.refreshFilesystemForRecord(record);
+            await this.refreshFilesystemForRecord(record, false);
             this.updateBluetoothPreloadState(record);
-            phase = 'restoring the normal MicroPython prompt';
-            await record.connection.getToNormal();
             phase = 'clearing the previous run state';
             await this.cmdToXRPMgr.clearIsRunning();
             phase = 'checking the XRP firmware';
@@ -1196,10 +1204,19 @@ export default class ConnectionMgr {
             this.IDSet(ConnectionType.BLUETOOTH);
             phase = 'checking installed plugins';
             await this.pluginMgr.pluginCheck();
+            phase = 'confirming the MicroPython prompt';
+            if (record.connection.wasManuallyDisconnected()) return;
+            if (!(await record.connection.checkPrompt())) {
+                throw new Error('The XRP console is not ready for file operations.');
+            }
             record.initialized = true;
             record.resumeActive = false;
             record.state = 'connected';
+            this.appMgr.emit(EventType.EVENT_CONNECTION_STATUS, ConnectionState.Connected.toString());
+            this.emitCachedFilesystem(record);
         } catch (error) {
+            record.initialized = false;
+            if (record.connection.wasManuallyDisconnected()) return;
             record.state = 'error';
             const detail = error instanceof Error ? error.message : String(error);
             record.error = `${phase} failed: ${detail}`;
@@ -1207,6 +1224,44 @@ export default class ConnectionMgr {
         } finally {
             this.appMgr.emit(EventType.EVENT_HIDE_BLUETOOTH_CONNECTING, 'hide-bluetooth-connecting');
             this.emitBLEFleet();
+        }
+    }
+
+    private async migrateBluetoothStartup(record: BLERobotSessionRecord): Promise<void> {
+        if (record.checkedStartupLauncher) return;
+        const execute = async (script: string) => {
+            const marker = 'BOOT_SAFETY:SCRIPT_DONE';
+            const output = await record.commands.executeRawUtility(script, marker, 35);
+            if (!output.some((line) => line.trim().endsWith(marker))) {
+                throw new Error('The startup check did not finish.');
+            }
+            return output.join('\r\n');
+        };
+        try {
+            const digest = await findLegacyLauncher(execute);
+            if (!record.connection.isConnected()) return;
+            if (digest && window.confirm(
+                `${record.alias} is set to run the last program at startup. Back up /main.py and enable safe startup?`,
+            )) {
+                const bootSafety = createBootSafetyClient(execute, () => record.connection.isConnected());
+                const report = await bootSafety.disableAutorun(digest);
+                if (report.mainIsSafe !== true) throw new Error('Safe startup could not be verified.');
+                this.appMgr.emit(EventType.EVENT_BLE_STARTUP_STATUS, {
+                    sessionId: record.sessionId,
+                    message: report.backupPath
+                        ? `Safe startup enabled. Previous /main.py backed up to ${report.backupPath}.`
+                        : 'Safe startup is enabled.',
+                });
+            }
+            record.checkedStartupLauncher = true;
+        } catch (error) {
+            console.warn('Could not check or migrate the XRP startup file:', error);
+            if (record.connection.isConnected()) {
+                this.appMgr.emit(EventType.EVENT_BLE_STARTUP_STATUS, {
+                    sessionId: record.sessionId,
+                    message: 'Startup verification could not finish. Use Boot Safety over USB if the connection problem returns.',
+                });
+            }
         }
     }
 
@@ -1378,14 +1433,10 @@ export default class ConnectionMgr {
         }
     }
 
-    private async refreshFilesystemForRecord(record: IDERobotSessionRecord): Promise<void> {
+    private async refreshFilesystemForRecord(record: IDERobotSessionRecord, publish = true): Promise<void> {
         const filesystemJson = await record.commands.getOnBoardFSTree(false);
-        if (filesystemJson) {
-            record.filesystemCache = filesystemJson;
-            this.appMgr.emit(EventType.EVENT_FILESYS, filesystemJson);
-        } else {
-            this.emitCachedFilesystem(record);
-        }
+        if (filesystemJson) record.filesystemCache = filesystemJson;
+        if (publish && record === this.getActiveRobotRecord()) this.emitCachedFilesystem(record);
     }
 
     private emitCachedFilesystem(record: IDERobotSessionRecord): void {
@@ -1450,6 +1501,7 @@ export default class ConnectionMgr {
                 throw new Error('Each XRP can only have one preferred program in a run.');
             }
             seen.add(request.sessionId);
+            CommandToXRPMgr.assertSessionProgramPath(request.path);
             const record = this.getRobotRecord(request.sessionId);
             if (!record) throw new Error(`Unknown XRP session: ${request.sessionId}`);
             const files = this.getProgramFilesForRecord(record);
@@ -1538,9 +1590,5 @@ export default class ConnectionMgr {
     public stop(): void {
         void this.disconnectAllUSB();
         void this.disconnectAllBluetooth();
-        const defaultBluetooth = this.connections[ConnectionType.BLUETOOTH] as BluetoothConnection;
-        if (!this.findBLESession(defaultBluetooth) && defaultBluetooth.isConnected()) {
-            void defaultBluetooth.disconnect();
-        }
     }
 }

@@ -33,7 +33,6 @@ export class CommandToXRPMgr {
     //private LAST_RUN: string | undefined;
 
     private PROCESSOR: number | undefined = undefined;
-    private lastRun: string | undefined = undefined;
 
     public BUSY: boolean = false;
 
@@ -123,27 +122,30 @@ export class CommandToXRPMgr {
     public async executeRawUtility(
         script: string,
         completionSentinel: string,
+        waitPolls?: number,
     ): Promise<string[]> {
         if (this.BUSY) {
             throw new Error('The XRP connection is busy. Try again when the current operation finishes.');
         }
-        if (!this.connection?.isConnected()) {
+        const connection = this.connection;
+        if (!connection?.isConnected()) {
             throw new Error('No XRP is connected.');
         }
 
         this.BUSY = true;
         try {
-            const output = await this.connection.writeUtilityCmdRaw(
+            const output = await connection.writeUtilityCmdRaw(
                 script,
                 true,
-                0,
+                1,
                 completionSentinel,
+                waitPolls,
             );
             return output ?? [];
         } finally {
             try {
-                if (this.connection.isConnected()) {
-                    await this.connection.getToNormal(3);
+                if (connection.isConnected()) {
+                    await connection.getToNormal(3);
                 }
             } finally {
                 this.BUSY = false;
@@ -158,7 +160,6 @@ export class CommandToXRPMgr {
     public setConnection(connection: Connection) {
         if (this.connection !== connection) {
             this.preparedDirectories.clear();
-            this.lastRun = undefined;
         }
         this.connection = connection;
     }
@@ -210,13 +211,12 @@ export class CommandToXRPMgr {
             "except Exception as err:\n" +
             "    print('Some kind of error clearing is running..' + err)\n";
 
-        await this.connection?.writeUtilityCmdRaw(cmd, true, 1);
-
-        // Get back into normal mode and omit the 3 lines from the normal message,
-        // don't want to repeat (assumes already on a normal prompt)
-        await this.connection?.getToNormal(3);
-
-        this.BUSY = false;
+        try {
+            await this.connection?.writeUtilityCmdRaw(cmd, true, 1);
+            await this.connection?.getToNormal(3);
+        } finally {
+            this.BUSY = false;
+        }
         if (this.DEBUG_CONSOLE_ON) this.cmdLogger.debug("fcg: out of clearIsRunning");
     }
 
@@ -276,10 +276,13 @@ export class CommandToXRPMgr {
             '    print("ERROR EX")\n' +
             "print(''.join(['{:02x}'.format(b) for b in machine.unique_id()]));";
 
-        const hiddenLines = await this.connection?.writeUtilityCmdRaw(cmd, true, 1);
-
-        await this.connection?.getToNormal(3);
-        this.BUSY = false;
+        let hiddenLines: string[] | undefined;
+        try {
+            hiddenLines = await this.connection?.writeUtilityCmdRaw(cmd, true, 1);
+            await this.connection?.getToNormal(3);
+        } finally {
+            this.BUSY = false;
+        }
         if (this.DEBUG_CONSOLE_ON) this.cmdLogger.debug('fcg: out of getVerionINfo');
 
         if (hiddenLines != undefined && hiddenLines.length > 0) {
@@ -313,7 +316,6 @@ export class CommandToXRPMgr {
     async checkIfNeedUpdate():Promise<string | undefined> {
         //This is only called when a new XRP is attached. Reset a few variables.
         this.XRPId = undefined;
-        this.lastRun = undefined;
         this.HAS_MICROPYTHON = true;    // this is set after connection is successful
         this.is_NanoXRP = false;
         this.connection?.setNanoXRP(false);
@@ -538,33 +540,23 @@ export class CommandToXRPMgr {
 
 
         //window.setPercent(25, "Fetching filesystem...");
-        const hiddenLines: string[] | undefined = await this.connection?.writeUtilityCmdRaw(getFilesystemCmd + sizeCmd, true, 1);
-
-        if (hiddenLines != undefined && hiddenLines.length > 0) {
-            this.changeToJSON(hiddenLines);
-            const fsData = JSON.stringify(this.treeData);
-            const szData = hiddenLines[1].split(' ');
-            this.calculateAvaiableSpace(parseInt(szData[0]), parseInt(szData[1]), parseInt(szData[2]));
-            if (notify) {
-                AppMgr.getInstance().emit(EventType.EVENT_FILESYS, fsData);
-            } else {
-                await this.connection?.getToNormal(3);
-                this.BUSY = false;
-                return fsData;
+        try {
+            const hiddenLines = await this.connection?.writeUtilityCmdRaw(getFilesystemCmd + sizeCmd, true, 1);
+            let fsData = "";
+            if (hiddenLines && hiddenLines.length >= 2) {
+                this.changeToJSON(hiddenLines);
+                fsData = JSON.stringify(this.treeData);
+                const szData = hiddenLines[1].split(' ');
+                this.calculateAvaiableSpace(parseInt(szData[0]), parseInt(szData[1]), parseInt(szData[2]));
+                if (notify) AppMgr.getInstance().emit(EventType.EVENT_FILESYS, fsData);
             }
+            await this.connection?.getToNormal(3);
+            return notify ? "" : fsData;
+        } finally {
+            this.BUSY = false;
         }
-
-        //window.setPercent(65, "Fetching filesystem...");
-
-        // Get back into normal mode and omit the 3 lines from the normal message,
-        // don't want to repeat (assumes already on a normal prompt)
-        await this.connection?.getToNormal(3);
-        this.BUSY = false;
-        if (this.DEBUG_CONSOLE_ON) this.cmdLogger.debug("fcg: out of getOnBoardFSTree");
-        //window.setPercent(100);
-        //window.resetPercentDelay();
-        return "";
     }
+
 
     calculateAvaiableSpace(blockSizeBytes: number, totalBlockCount: number, totalBlocksFree: number) {
         const totalBytes = blockSizeBytes * totalBlockCount;
@@ -1154,15 +1146,18 @@ export class CommandToXRPMgr {
             "onboard_file.close()\n" +
             "sys.stdout.write('###DONE READING FILE###')\n";
 
-        const hiddenLines = await this.connection?.writeUtilityCmdRaw(cmd, true, 1, "###DONE READING FILE###");
-        let lines = hiddenLines!.join('\r\n');
-        if(lines.length > 0){ 
-            lines = lines.slice(2, lines[0].length - 27);  // Get rid of 'OK' and '###DONE READING FILE###'
+        try {
+            const connection = this.connection;
+            const hiddenLines = await connection?.writeUtilityCmdRaw(cmd, true, 1, "###DONE READING FILE###");
+            let lines = hiddenLines!.join('\r\n');
+            if (lines.length > 0) {
+                lines = lines.slice(2, lines[0].length - 27);  // Get rid of 'OK' and '###DONE READING FILE###'
+            }
+            await connection?.getToNormal(3);
+            return Array.from(new TextEncoder().encode(lines));
+        } finally {
+            this.BUSY = false;
         }
-
-        this.BUSY = false;
-        await this.connection?.getToNormal(3);
-        return Array.from(new TextEncoder().encode(lines));
 
     }
     
@@ -1210,95 +1205,54 @@ export class CommandToXRPMgr {
     /*** Run Program routines  ***/
 
     
-    async updateMainFile(fileToEx: string, usePercent: boolean = true): Promise<string> {
-
-        if (this.BUSY == true) {
-            return "";
+    static assertSessionProgramPath(path: string): void {
+        const segments: string[] = [];
+        for (const part of path.replace(/\\/g, '/').split('/')) {
+            if (part === '..') segments.pop();
+            else if (part && part !== '.') segments.push(part);
         }
-        this.BUSY = true;
-
-        let fileToEx2 = fileToEx;
-        if (fileToEx.startsWith('/')) {
-            fileToEx2 = fileToEx.slice(1);
+        if (['main.py', 'boot.py'].includes(segments.join('/').toLowerCase())) {
+            throw new Error('Choose a program other than /main.py or /boot.py. Use Boot Safety to configure startup.');
         }
+    }
 
-        const value = "import os\n" +
-            "import sys\n" +
-            //"from machine import Pin\n" +
-            "import time\n" +
-            "FILE_PATH = '/lib/ble/isrunning'\n" +
-            "doNothing = False\n" +
-            "x = os.dupterm(None, 0)\n" +
-            "if(x == None):\n" +
-            "   import ble.blerepl\n" +
-            "else:\n" +
-            "   os.dupterm(x,0)\n" +
-            //"button = Pin(22, Pin.IN, Pin.PULL_UP)\n" +
-            //"time.sleep(0.1)\n" +
-            //"if(button.value() == 0):\n" +
-            //"   sys.exit()\n" +
-            "try:\n" +
-            "   with open(FILE_PATH, 'r+b') as file:\n" +
-            "      byte = file.read(1)\n" +
-            "      if byte == b'\\x01':\n" +
-            "         file.seek(0)\n" +
-            "         file.write(b'\\x00')\n" +
-            "         doNothing = True\n" +
-            //"      else:\n" +
-            //"         file.seek(0)\n" +
-            //"         file.write(b'\\x01')\n" +
-            "   if(not doNothing):\n" +
-            "       with open('" + fileToEx + "', mode='r') as exfile:\n" +
-            "           code = exfile.read()\n" +
-            "       execCode = compile(code, '" + fileToEx2 + "', 'exec')\n" +
-            "       exec(execCode)\n" +
-            //"       with open(FILE_PATH, 'r+b') as file:\n" +
-            //"           file.write(b'\\x00')\n" +
-            "except Exception as e:\n" +
-            "   import sys\n" +
-            "   sys.print_exception(e)\n" +
-           // "   with open(FILE_PATH, 'r+b') as file:\n" +
-           // "      file.write(b'\\x00')\n" +
-            "finally:\n" +
-            "   import gc\n" +
-            "   gc.collect()\n" +
-            "   if 'XRPLib.resetbot' in sys.modules:\n" +
-            "      del sys.modules['XRPLib.resetbot']\n" +
-            "   import XRPLib.resetbot";
-
-        this.BUSY = false;
-        const mainFile = {
-            path: '/main.py',
-            byteLength: new TextEncoder().encode(value).length,
-        };
-        let needsMainUpload = this.lastRun == undefined || this.lastRun != fileToEx;
-        let mainFileVerified = false;
-        if (!needsMainUpload) {
-            try {
-                await this.verifyUploadedFiles([mainFile]);
-                mainFileVerified = true;
-            } catch {
-                needsMainUpload = true;
-            }
-        }
-        if (needsMainUpload) {
-            await this.uploadFile("//main.py", value, usePercent);
-        }
-        if (!mainFileVerified) {
-            await this.verifyUploadedFiles([mainFile]);
-        }
-        this.lastRun = fileToEx;
-
-        return value;
+    async runProgram(
+        path: string,
+        options: { refreshFilesystem?: boolean; emitProgramExecuted?: boolean } = {},
+    ): Promise<void> {
+        CommandToXRPMgr.assertSessionProgramPath(path);
+        const pathBytes = Array.from(new TextEncoder().encode(path));
+        const lines = `import os
+import sys
+_xrp_term = os.dupterm(None, 0)
+if _xrp_term is None:
+    import ble.blerepl
+else:
+    os.dupterm(_xrp_term, 0)
+_xrp_path = bytes([${pathBytes.join(',')}]).decode()
+try:
+    with open(_xrp_path, "r") as _xrp_file:
+        _xrp_code = _xrp_file.read()
+    exec(compile(_xrp_code, _xrp_path.lstrip("/"), "exec"))
+except Exception as _xrp_error:
+    sys.print_exception(_xrp_error)
+finally:
+    import gc
+    gc.collect()
+    if "XRPLib.resetbot" in sys.modules:
+        del sys.modules["XRPLib.resetbot"]
+    import XRPLib.resetbot
+`;
+        await this.executeLines(lines, options);
     }
 
     async executeLines(
         lines: string,
         options: { refreshFilesystem?: boolean; emitProgramExecuted?: boolean } = {},
     ) {
-        if (this.BUSY == true) {
-            return;
-        }
+        if (this.BUSY) throw new Error('The XRP connection is busy.');
+        const connection = this.connection;
+        if (!connection) throw new Error('No XRP is connected.');
         if (this.DEBUG_CONSOLE_ON) this.cmdLogger.debug("fcg: in executeLines");
 
         this.BUSY = true;
@@ -1322,7 +1276,7 @@ export class CommandToXRPMgr {
         lines = cleanUp + lines;
 
         try {
-            await this.connection?.goCommand(lines);
+            await connection.goCommand(lines);
         } finally {
             // A failed or interrupted BLE write must not leave this XRP's
             // command manager permanently busy for every later Run attempt.
@@ -1333,15 +1287,10 @@ export class CommandToXRPMgr {
         // Make sure to update the filesystem as there is a small chance that the program saved something like a log file.
         const refreshFilesystem = options.refreshFilesystem ?? true;
         const emitProgramExecuted = options.emitProgramExecuted ?? true;
-        if (refreshFilesystem) {
-            setTimeout(() => {
-                this.getOnBoardFSTree().then(() => {
-                    if (emitProgramExecuted) {
-                        AppMgr.getInstance().emit(EventType.EVENT_PROGRAM_EXECUTED, '');
-                    }
-                });
-            });
-        } else if (emitProgramExecuted) {
+        if (refreshFilesystem && this.connection === connection && connection.isConnected()) {
+            await this.getOnBoardFSTree();
+        }
+        if (emitProgramExecuted && this.connection === connection && connection.isConnected()) {
             AppMgr.getInstance().emit(EventType.EVENT_PROGRAM_EXECUTED, '');
         }
     }
@@ -1350,11 +1299,10 @@ export class CommandToXRPMgr {
      * stopProgram - stop program execution on the XRP because they pushed the STOP button
      */
     async stopProgram(): Promise<void> {
-        if (this.connection) {
-            await this.connection.prepareForStop();
-            await this.connection.getToREPL();
-            this.BUSY = false;
-        }
+        const connection = this.connection;
+        if (!connection || await connection.prepareForStop()) return;
+        if (this.BUSY) throw new Error('The XRP connection is busy.');
+        if (!(await connection.getToREPL())) throw new Error('The XRP did not return to the MicroPython console.');
     }
 
     /**

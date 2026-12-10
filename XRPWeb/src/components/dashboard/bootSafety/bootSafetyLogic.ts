@@ -64,6 +64,7 @@ export type BootSafetyReport = {
   currentBackupPath?: string;
   backups: string[];
   mainPreview: string;
+  legacyLauncherDigest?: string;
   fields: Record<string, string>;
 };
 
@@ -177,11 +178,51 @@ export function parseBootSafetyOutput(output: string): BootSafetyReport {
     currentBackupPath: fields.CURRENT_BACKUP_PATH || undefined,
     backups,
     mainPreview,
+    legacyLauncherDigest: /^[a-f0-9]{64}$/.test(fields.LEGACY_LAUNCHER ?? "")
+      ? fields.LEGACY_LAUNCHER
+      : undefined,
     fields,
   };
 }
 
 const SAFE_MAIN_PYTHON_LITERAL = `r'''${SAFE_MAIN_CONTENT}'''`;
+
+const PYTHON_PATH_IMPORTS = `try:
+    import binascii
+except ImportError:
+    import ubinascii as binascii
+`;
+
+const LEGACY_LAUNCHER_CHECK = `
+def boot_safety_legacy_digest():
+    try:
+        with open("/main.py", "rb") as handle:
+            content = handle.read(2049)
+    except OSError as error:
+        if error.args and error.args[0] == 2:
+            return ""
+        raise
+    if len(content) > 2048 or not content.startswith(b"import os\\nimport sys\\nimport time\\n"):
+        return ""
+    # The former IDE launcher had only two variable fields: the file path
+    # in its open() call and the matching filename in its compile() call.
+    prefix = b"import os\\nimport sys\\nimport time\\nFILE_PATH = '/lib/ble/isrunning'\\ndoNothing = False\\nx = os.dupterm(None, 0)\\nif(x == None):\\n   import ble.blerepl\\nelse:\\n   os.dupterm(x,0)\\ntry:\\n   with open(FILE_PATH, 'r+b') as file:\\n      byte = file.read(1)\\n      if byte == b'\\\\x01':\\n         file.seek(0)\\n         file.write(b'\\\\x00')\\n         doNothing = True\\n   if(not doNothing):\\n       with open('"
+    middle = b"', mode='r') as exfile:\\n           code = exfile.read()\\n       execCode = compile(code, '"
+    suffix = b"', 'exec')\\n       exec(execCode)\\nexcept Exception as e:\\n   import sys\\n   sys.print_exception(e)\\nfinally:\\n   import gc\\n   gc.collect()\\n   if 'XRPLib.resetbot' in sys.modules:\\n      del sys.modules['XRPLib.resetbot']\\n   import XRPLib.resetbot"
+    if not content.startswith(prefix) or not content.endswith(suffix):
+        return ""
+    fields = content[len(prefix):-len(suffix)].split(middle)
+    if len(fields) != 2 or not fields[0] or fields[0].lstrip(b"/") != fields[1]:
+        return ""
+    if any(char in fields[0] for char in (b"'", b"\\r", b"\\n", b"\\\\", b"\\x00")):
+        return ""
+${PYTHON_PATH_IMPORTS.split("\n").filter(Boolean).map(line => "    " + line).join("\n")}
+    try:
+        import hashlib
+    except ImportError:
+        import uhashlib as hashlib
+    return binascii.hexlify(hashlib.sha256(content).digest()).decode()
+`;
 
 const COMMON_SCRIPT_HELPERS = `
 def boot_safety_exists(path):
@@ -211,7 +252,7 @@ def boot_safety_backups():
         if name == "main_autorun_backup.py":
             indexed.append((0, "/" + name))
         elif name.startswith("main_autorun_backup_") and name.endswith(".py"):
-            number = name[20:-3]
+            number = name[len("main_autorun_backup_"):-3]
             if number.isdigit():
                 indexed.append((int(number), "/" + name))
     indexed.sort()
@@ -230,7 +271,45 @@ def boot_safety_next_backup():
 
 def boot_safety_message(error):
     return str(error).replace("\\r", " ").replace("\\n", " ")[:240]
+
+def boot_safety_replace_main(content):
+    backup_path = ""
+    temporary_path = "/.xrp_boot_safety_tmp"
+    index = 0
+    while boot_safety_exists(temporary_path):
+        index += 1
+        temporary_path = "/.xrp_boot_safety_tmp_" + str(index)
+    try:
+        boot_safety_write(temporary_path, content)
+        if boot_safety_read(temporary_path) != content:
+            raise Exception("Startup file verification failed")
+        if boot_safety_exists("/main.py"):
+            with open("/main.py", "rb") as handle:
+                previous_main = handle.read()
+            backup_path = boot_safety_next_backup()
+            with open(backup_path, "wb") as handle:
+                handle.write(previous_main)
+            with open(backup_path, "rb") as handle:
+                if handle.read() != previous_main:
+                    raise Exception("Startup backup verification failed")
+        os.rename(temporary_path, "/main.py")
+        if boot_safety_read("/main.py") != content:
+            if backup_path:
+                os.rename(backup_path, "/main.py")
+            raise Exception("Installed startup file could not be verified")
+    finally:
+        if boot_safety_exists(temporary_path):
+            os.remove(temporary_path)
+    return backup_path
 `;
+
+export function buildLegacyLauncherProbe(): string {
+  return `${LEGACY_LAUNCHER_CHECK}
+print("BOOT_SAFETY:LEGACY_LAUNCHER=" + boot_safety_legacy_digest())
+print("BOOT_SAFETY:STATUS=OK")
+print("BOOT_SAFETY:SCRIPT_DONE")
+`;
+}
 
 export function buildInspectScript(): string {
   return `import os
@@ -270,33 +349,27 @@ print("BOOT_SAFETY:SCRIPT_DONE")
 `;
 }
 
-export function buildDisableAutorunScript(): string {
+export function buildDisableAutorunScript(expectedLegacyDigest?: string): string {
+  if (expectedLegacyDigest !== undefined && !/^[a-f0-9]{64}$/.test(expectedLegacyDigest)) {
+    throw new Error("Invalid startup file fingerprint.");
+  }
   return `import os
 import sys
 ${COMMON_SCRIPT_HELPERS}
+${expectedLegacyDigest ? LEGACY_LAUNCHER_CHECK : ""}
 safe_main = ${SAFE_MAIN_PYTHON_LITERAL}
 backup_path = ""
 main_existed = False
 try:
+    ${expectedLegacyDigest ? `if boot_safety_legacy_digest() != "${expectedLegacyDigest}":
+        raise Exception("The startup file changed. Reconnect before migrating it.")` : ""}
     main_existed = boot_safety_exists("/main.py")
     current = boot_safety_read("/main.py") if main_existed else ""
     if ${JSON.stringify(BOOT_SAFETY_MARKER)} in current:
         safe_written = False
         message = "Autorun is already disabled"
     else:
-        if main_existed:
-            backup_path = boot_safety_next_backup()
-            os.rename("/main.py", backup_path)
-        try:
-            boot_safety_write("/main.py", safe_main)
-            if boot_safety_read("/main.py") != safe_main:
-                raise Exception("Safe main verification failed")
-        except Exception:
-            if boot_safety_exists("/main.py"):
-                os.remove("/main.py")
-            if backup_path and boot_safety_exists(backup_path):
-                os.rename(backup_path, "/main.py")
-            raise
+        backup_path = boot_safety_replace_main(safe_main)
         safe_written = True
         message = "Autorun disabled safely"
     print("BOOT_SAFETY:STATUS=OK")
@@ -333,7 +406,7 @@ current_backup_path = ""
 current_existed = False
 current_content = ""
 try:
-    valid_backup = (selected_backup == "/main_autorun_backup.py" or (selected_backup.startswith("/main_autorun_backup_") and selected_backup.endswith(".py") and selected_backup[21:-3].isdigit()))
+    valid_backup = (selected_backup == "/main_autorun_backup.py" or (selected_backup.startswith("/main_autorun_backup_") and selected_backup.endswith(".py") and selected_backup[len("/main_autorun_backup_"):-3].isdigit()))
     if not valid_backup:
         raise Exception("Invalid autorun backup path")
     if not boot_safety_exists(selected_backup):

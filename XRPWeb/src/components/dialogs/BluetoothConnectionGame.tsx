@@ -9,13 +9,15 @@ type Props = {
     robotNames: string[];
     error?: string;
     onClose: () => void;
+    onRepair?: () => void;
+    startupMessages?: string[];
 };
 
 type Direction = 'ArrowUp' | 'ArrowDown' | 'ArrowLeft' | 'ArrowRight';
 const DIRECTIONS: Direction[] = ['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight'];
 const BOARD_SIZE = 5;
 
-export default function BluetoothConnectionGame({ status, robotNames, error, onClose }: Props) {
+export default function BluetoothConnectionGame({ status, robotNames, error, onClose, onRepair, startupMessages }: Props) {
     const [game, setGame] = useState({ robot: 12, energy: 13, score: 0 });
     const [elapsed, setElapsed] = useState(0);
     const startedAt = useRef(Date.now());
@@ -125,6 +127,8 @@ export default function BluetoothConnectionGame({ status, robotNames, error, onC
                 <span className="text-sm tabular-nums text-mountain-mist-300">Elapsed: {elapsed}s</span>
             </footer>
             {status === 'error' && error && <p className="break-words text-sm text-cinnabar-300">{error}</p>}
+            {startupMessages?.map((message) => <p key={message} role="status" className="break-words text-sm text-mountain-mist-100">{message}</p>)}
+            {onRepair && <button type="button" onClick={onRepair} className="self-end rounded border border-cyan-300 px-3 py-1.5 text-sm text-cyan-100">Repair connection</button>}
         </section>
     );
 }

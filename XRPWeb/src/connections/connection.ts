@@ -31,7 +31,8 @@ abstract class Connection {
     private specialForceOutputFlag: boolean = false;
     private catchOk: boolean = false;
     private isRunBusy = false;
-    private runError: string | undefined = undefined;
+    private programRun?: Promise<void>;
+    private runLinkGeneration = 0;
     private collectedData: string = '';
     private collectedRawData: number[] = [];
     private isCollectedRawData: boolean = false;
@@ -381,12 +382,17 @@ abstract class Connection {
     // Providing an offset will skip subsequent lines after the
     // found line set by startReaduntil.
     // Loops forever if never finds line set by startReaduntil()
-    async haltUntilRead(omitOffset: number = 0, waitTime: number = -1): Promise<string[]> {
+    async haltUntilRead(
+        omitOffset: number = 0,
+        waitTime: number = -1,
+        runGeneration?: number,
+    ): Promise<string[]> {
         let waitOmitOffset = 0;
         let numTimes = waitTime;
 
         // Re-evaluate collected data for readUntil line every 85ms
-        while (this.connectionStates === ConnectionState.Connected && numTimes != 0) {
+        while (this.connectionStates === ConnectionState.Connected && numTimes != 0 &&
+            (runGeneration === undefined || this.runLinkGeneration === runGeneration)) {
             const tempLines = this.collectedData.split('\r\n');
 
             for (let i = 0; i < tempLines.length; i++) {
@@ -421,6 +427,7 @@ abstract class Connection {
             }
             await new Promise((resolve) => setTimeout(resolve, 85));
             
+            if (runGeneration !== undefined && this.runLinkGeneration !== runGeneration) return [];
             if (waitTime === -2 && this.isRunBusy === false) {
                 return tempLines;
             }
@@ -439,15 +446,18 @@ abstract class Connection {
         //await this.haltUntilRead(3);
     }
 
-    async getToRaw() {
+    async getToRaw(runGeneration?: number) {
         let lastError: unknown;
         for (let attempt = 1; attempt <= this.replTransitionAttempts; attempt += 1) {
             try {
+                if (runGeneration !== undefined && runGeneration !== this.runLinkGeneration) break;
                 this.startReaduntil('raw REPL; CTRL-B to exit');
                 // Refer to pyboard.py for "\r" https://github.com/micropython/micropython/blob/master/tools/pyboard.py#L326-L334
                 await this.writeToDevice('\r' + this.CTRL_CMD_KINTERRUPT + this.CTRL_CMD_KINTERRUPT); // ctrl-C twice: interrupt any running program
+                if (runGeneration !== undefined && runGeneration !== this.runLinkGeneration) break;
                 await this.writeToDevice('\r' + this.CTRL_CMD_RAWMODE);
-                await this.haltUntilRead(2, this.replTransitionWaitPolls);
+                await this.haltUntilRead(2, this.replTransitionWaitPolls, runGeneration);
+                if (runGeneration !== undefined && runGeneration !== this.runLinkGeneration) break;
                 if (this.readUntilMatched) {
                     await this.softReset();
                     return;
@@ -459,6 +469,9 @@ abstract class Connection {
             if (attempt < this.replTransitionAttempts) {
                 await new Promise((resolve) => setTimeout(resolve, 100));
             }
+        }
+        if (runGeneration !== undefined && runGeneration !== this.runLinkGeneration) {
+            throw new Error('The XRP connection changed while entering the program console.');
         }
         const detail = lastError instanceof Error ? lastError.message : String(lastError);
         throw new Error(
@@ -493,19 +506,21 @@ abstract class Connection {
         await this.exitRawREPL(omitOffset);
     }
 
-    private async exitRawREPL(omitOffset: number): Promise<void> {
+    private async exitRawREPL(omitOffset: number, runGeneration?: number): Promise<void> {
         let lastError: unknown;
         for (let attempt = 1; attempt <= this.replTransitionAttempts; attempt += 1) {
             try {
+                if (runGeneration !== undefined && runGeneration !== this.runLinkGeneration) break;
                 if (attempt > 1) {
-                    await this.getToRaw();
+                    await this.getToRaw(runGeneration);
                 }
                 //this.startReaduntil("Raspberry Pi Pico W with RP2040");
                 this.startReaduntil('MicroPython');
                 //this.startReaduntil("information.");
                 // https://github.com/micropython/micropython/blob/master/tools/pyboard.py#L360 for "\r"
                 await this.writeToDevice('\r' + this.CTRL_CMD_NORMALMODE);
-                await this.haltUntilRead(omitOffset, this.replTransitionWaitPolls);
+                await this.haltUntilRead(omitOffset, this.replTransitionWaitPolls, runGeneration);
+                if (runGeneration !== undefined && runGeneration !== this.runLinkGeneration) break;
                 if (this.readUntilMatched) return;
                 lastError = new Error('The XRP did not answer the normal REPL prompt.');
             } catch (error) {
@@ -537,6 +552,7 @@ abstract class Connection {
         waitForCmdEnd: boolean = false,
         omitAmount: number = 0,
         customWaitForStr: string = '>',
+        waitPolls: number = 300,
     ): Promise<string[] | undefined> {
         // Get into raw mode
         await this.getToRaw();
@@ -556,89 +572,78 @@ abstract class Connection {
             this.startReaduntil(customWaitForStr);
             await this.writeToDevice(this.CTRL_CMD_SOFTRESET);
             if (customWaitForStr == '>') await this.waitUntilOK();
-            return await this.haltUntilRead(omitAmount, 300); //added timeout since micropython 1.19 sometimes will not get the soft reset and hang
+            return await this.haltUntilRead(omitAmount, waitPolls); //added timeout since micropython 1.19 sometimes will not get the soft reset and hang
         } else {
             await this.writeToDevice(this.CTRL_CMD_SOFTRESET);
         }
         return;
     }
 
-    async goCommand(lines: string) {
-        
-        // Get into raw mode
-        await this.getToRaw();
-
-        // Not really needed for hiding output to terminal since raw does not echo
-        // but is needed to only grab the FS lines/data
-
-        this.isRunBusy = true;
-        this.startReaduntil(">");
-
-        // Send the cmd string
-        const numberOfChunks = Math.ceil(lines.length / this.XRP_SEND_BLOCK_SIZE) + 1;
-        for (let b = 0; b < numberOfChunks; b++) {
-            const writeDataCMD = lines.slice(b * this.XRP_SEND_BLOCK_SIZE, (b + 1) * this.XRP_SEND_BLOCK_SIZE);
-            await this.writeToDevice(writeDataCMD);
-        }
-
-        await this.writeToDevice("\x04");
-        this.specialForceOutputFlag = true;  //you see the OK, but also get any fast output
-        this.catchOk = true;
-        //await this.waitUntilOK();
-        const result = await this.haltUntilRead(1, -2);
-
-        /*
-                This is where errors can be checked for that were returned incase we want to give a better explanation
-                The error information is put into a global variable for end processing if needed.
-
-                If we get an exception here it means that the unplugged or reset the XRP while the program was running.
-        */
-        this.runError = undefined;
-        try {
-            for (let i = 0; i < result.length; i++) {
-                if (result[i].includes("[Errno", 0)) {
-                    this.runError = result[i];
-                    console.log("run time error: " + this.runError);
-                }
-            }
-        }
-        catch {
-            this.specialForceOutputFlag = false;
-            this.isRunBusy = false;
-            return;
-        }
-
-        // Get back into normal mode and omit the 3 lines from the normal message,
-        // don't want to repeat (assumes already on a normal prompt)
+    protected invalidateProgramRun(): void {
+        this.runLinkGeneration += 1;
+        this.programRun = undefined;
+        this.isRunBusy = false;
+        this.STOP = false;
+        this.catchOk = false;
         this.specialForceOutputFlag = false;
-        await this.getToRaw();
-        this.specialForceOutputFlag = true;
+        this.startReaduntil('');
+    }
 
-        //TODO: this.doPrintSeparator?.();
+    async goCommand(lines: string): Promise<void> {
+        if (this.programRun) throw new Error('An XRP program is already running.');
+        const generation = this.runLinkGeneration;
+        const run = this.executeProgramLines(lines, generation);
+        this.programRun = run;
+        try {
+            await run;
+        } finally {
+            if (this.programRun === run) this.invalidateProgramRun();
+        }
+    }
 
-        await this.exitRawREPL(3);
+    private async executeProgramLines(lines: string, generation: number): Promise<void> {
+        const assertSameLink = () => {
+            if (generation !== this.runLinkGeneration || !this.isConnected()) {
+                throw new Error('The XRP connection changed while running the program.');
+            }
+        };
+        await this.getToRaw(generation);
+        assertSameLink();
+        for (let offset = 0; offset < lines.length && !this.STOP; offset += this.XRP_SEND_BLOCK_SIZE) {
+            await this.writeToDevice(lines.slice(offset, offset + this.XRP_SEND_BLOCK_SIZE));
+            assertSameLink();
+        }
 
-        // if they pushed the stop button while lines was executing
+        if (!this.STOP) {
+            this.isRunBusy = true;
+            this.specialForceOutputFlag = true;
+            this.catchOk = true;
+            this.startReaduntil("\x04\x04>");
+            await this.writeToDevice("\x04");
+            assertSameLink();
+            const result = await this.haltUntilRead(1, -2, generation);
+            assertSameLink();
+            const runError = result.find((line) => line.includes('[Errno'));
+            if (runError) this.connLogger.debug(`XRP runtime error: ${runError}`);
+        }
+
+        this.specialForceOutputFlag = false;
         if (this.STOP) {
-            this.specialForceOutputFlag = false;
-            this.STOP = false
-            //We were hammering on ctrl-c up to get the program to stop (because timer routines don't stop).
-            //Meaning finally did not run. We will run the resetbot routine
+            if (!(await this.getToREPL())) throw new Error('The XRP did not return to the MicroPython console.');
+            if (generation !== this.runLinkGeneration) return;
             const cmd = "import sys\n" +
                 "if 'XRPLib.resetbot' in sys.modules:\n" +
                 "   del sys.modules['XRPLib.resetbot']\n" +
                 "from XRPLib.resetbot import reset_hard\n" +
-                "reset_hard()\n"
+                "reset_hard()\n";
             await this.writeUtilityCmdRaw(cmd, true, 1);
+            assertSameLink();
+            await this.getToNormal(3);
+        } else {
+            await this.exitRawREPL(3, generation);
         }
-
-        //TODO: this.stopJoyPackets?.(); //just incase they were running.
-
-        this.isRunBusy = false;
-        // Make sure to update the filesystem after modifying it
-        this.specialForceOutputFlag = false;
     }
-    
+
 
     /**
      * isBusy
@@ -654,16 +659,22 @@ abstract class Connection {
     }
 
     async checkPrompt(): Promise<boolean> {
-        this.startReaduntil(">>>");
-        await this.writeToDevice("\r"); //do a linefeed and see if the REPL responds
-        const result = await this.haltUntilRead(1, 10); //this should be fast
-        if(result.length == 0){
-            return false;
-        }
-        else{
-            return true;
-        }
+        return this.requestNormalPrompt("\r", 10);
+    }
 
+    protected async interruptToPrompt(): Promise<boolean> {
+        return this.requestNormalPrompt(this.CTRL_CMD_KINTERRUPT.repeat(2) + this.CTRL_CMD_NORMALMODE + "\r", 15);
+    }
+
+    private async requestNormalPrompt(command: string, waitPolls: number): Promise<boolean> {
+        this.startReaduntil('>>> ');
+        try {
+            await this.writeToDevice(command);
+            const response = await this.haltUntilRead(1, waitPolls);
+            return response.some((line) => /^\s*(>>> )+$/.test(line));
+        } finally {
+            this.startReaduntil('');
+        }
     }
 
      /**
@@ -712,17 +723,14 @@ abstract class Connection {
         }
         return gotToPrompt;
     }
-    async prepareForStop() {
-
-        if(this.isBusy() && this.isRunBusy === false){    //don't try and STOP if the code is BUSY but not from Running a user program.
-            return;
-        }
-        if(this.isRunBusy){  //if the program is running do ctrl-c until we know it has stopped
-            this.STOP = true;  //let the executeLines code know when it stops, it stopped because the STOP button was pushed
-            this.specialForceOutputFlag = false; //turn off showing output so they don't see the keyboardInterrupt and stack trace.
-            this.isRunBusy = false;
-            return
-        }
+    async prepareForStop(): Promise<boolean> {
+        const run = this.programRun;
+        if (!run) return false;
+        this.STOP = true;
+        this.isRunBusy = false;
+        this.specialForceOutputFlag = false;
+        await run;
+        return true;
     }
 
 }

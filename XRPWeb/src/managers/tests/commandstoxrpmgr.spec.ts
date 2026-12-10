@@ -208,16 +208,48 @@ describe('CommandToXRPMgr session isolation', () => {
         expect(commands.BUSY).toBe(false);
     });
 
-    it('does not verify an unchanged main.py twice', async () => {
+    it('runs the selected program directly without writing boot files', async () => {
+        const goCommand = vi.fn(async (_script: string) => undefined);
         const commands = new CommandToXRPMgr(false);
-        const uploadFile = vi.spyOn(commands, 'uploadFile').mockResolvedValue(undefined);
-        const verify = vi.spyOn(commands, 'verifyUploadedFiles').mockResolvedValue(undefined);
+        commands.setConnection({ goCommand } as unknown as Connection);
+        const upload = vi.spyOn(commands, 'uploadFile');
+        const options = { refreshFilesystem: false, emitProgramExecuted: false };
 
-        await commands.updateMainFile('/sender.py', false);
-        await commands.updateMainFile('/sender.py', false);
+        await commands.runProgram('/año.py', options);
+        await commands.runProgram('/another.py', options);
 
-        expect(uploadFile).toHaveBeenCalledOnce();
-        expect(verify).toHaveBeenCalledTimes(2);
+        expect(upload).not.toHaveBeenCalled();
+        expect(goCommand).toHaveBeenCalledTimes(2);
+        expect(goCommand.mock.calls[0][0]).toContain('bytes([47,97,195,177,111,46,112,121]).decode()');
+        expect(goCommand.mock.calls[0][0]).toContain('exec(compile(_xrp_code');
+        await expect(commands.runProgram('/lib/../main.py', options)).rejects.toThrow('Boot Safety');
+        await expect(commands.runProgram('//boot.py', options)).rejects.toThrow('Boot Safety');
+        expect(goCommand).toHaveBeenCalledTimes(2);
+    });
+
+    it('releases the filesystem lock if a listing is interrupted', async () => {
+        const connection = {
+            writeUtilityCmdRaw: vi.fn(async () => { throw new Error('link interrupted'); }),
+        } as unknown as Connection;
+        const commands = new CommandToXRPMgr(false);
+        commands.setConnection(connection);
+
+        await expect(commands.getOnBoardFSTree(false)).rejects.toThrow('link interrupted');
+        expect(commands.BUSY).toBe(false);
+    });
+
+    it('keeps the completion marker in the output of a boot utility', async () => {
+        const marker = 'BOOT_SAFETY:SCRIPT_DONE';
+        const connection = {
+            isConnected: () => true,
+            writeUtilityCmdRaw: vi.fn(async (_script, _wait, omitOffset: number) =>
+                ['OKBOOT_SAFETY:STATUS=OK', marker].slice(0, 1 + omitOffset)),
+            getToNormal: vi.fn(async () => undefined),
+        } as unknown as Connection;
+        const commands = new CommandToXRPMgr(false);
+        commands.setConnection(connection);
+
+        await expect(commands.executeRawUtility('print("done")', marker)).resolves.toContain(marker);
         expect(commands.BUSY).toBe(false);
     });
 

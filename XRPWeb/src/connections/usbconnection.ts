@@ -251,6 +251,7 @@ export class USBConnection extends Connection {
      */
     private async onDisconnected() {
         this.connLogger.debug('USB connection is lost');
+        this.invalidateProgramRun();
         if(this.port != undefined){
             //this.disconnect = true;
             if(this.reader != undefined){
@@ -364,6 +365,7 @@ export class USBConnection extends Connection {
      *   The port is already open.
      */
     public async disconnect(): Promise<void> {
+        this.invalidateProgramRun();
         this.connectionStates =
             ConnectionState.Disconnected;
 

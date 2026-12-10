@@ -4,6 +4,7 @@ import { CommandToXRPMgr } from "@/managers/commandstoxrpmgr";
 import {
   buildDisableAutorunScript,
   buildInspectScript,
+  buildLegacyLauncherProbe,
   buildRestoreAutorunScript,
   parseBootSafetyOutput,
   type BootSafetyReport,
@@ -12,7 +13,7 @@ import {
 export type BootSafetyClient = {
   isConnected: () => boolean;
   inspect: () => Promise<BootSafetyReport>;
-  disableAutorun: () => Promise<BootSafetyReport>;
+  disableAutorun: (expectedLegacyDigest?: string) => Promise<BootSafetyReport>;
   restoreAutorun: (backupPath: string) => Promise<BootSafetyReport>;
 };
 
@@ -36,10 +37,14 @@ export function createBootSafetyClient(
   return {
     isConnected,
     inspect: () => execute(buildInspectScript()),
-    disableAutorun: () => execute(buildDisableAutorunScript()),
+    disableAutorun: (expectedLegacyDigest) => execute(buildDisableAutorunScript(expectedLegacyDigest)),
     restoreAutorun: (backupPath: string) =>
       execute(buildRestoreAutorunScript(backupPath)),
   };
+}
+
+export async function findLegacyLauncher(execute: BootSafetyScriptExecutor): Promise<string | undefined> {
+  return assertSuccessfulReport(parseBootSafetyOutput(await execute(buildLegacyLauncherProbe()))).legacyLauncherDigest;
 }
 
 const executeOnConnectedXrp: BootSafetyScriptExecutor = async (script) => {
