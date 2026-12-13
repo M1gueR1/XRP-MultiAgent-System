@@ -20,6 +20,60 @@ type MutableBluetoothConnection = {
 };
 
 describe('BluetoothConnection write reliability', () => {
+    it('waits for the split Raw REPL prompt without printing its > in the shell', async () => {
+        const connection = new BluetoothConnection({} as ConnectionMgr, { autoReconnect: false });
+        Object.assign(connection, { connectionStates: ConnectionState.Connected });
+        const receive = (data: string) =>
+            (connection as unknown as MutableBluetoothConnection)
+                .processRuntimeUARTData(new TextEncoder().encode(data));
+        const terminal = vi.spyOn(connection, 'onData');
+        vi.spyOn(connection, 'writeToDevice').mockImplementation(async (command) => {
+            if (command === '\r\x01') {
+                receive('raw REPL; CTRL-B to exit\r\n');
+                setTimeout(() => receive('>'), 100);
+            }
+        });
+
+        await connection.getToRaw(undefined, true);
+        expect(terminal).not.toHaveBeenCalled();
+    });
+    it('collects only the active UART notification bytes and keeps the raw file response intact', async () => {
+        const connection = new BluetoothConnection({} as ConnectionMgr, { autoReconnect: false });
+        const encoder = new TextEncoder();
+        const reader = Object.assign(new EventTarget(), { value: undefined as DataView | undefined });
+        const staleReader = Object.assign(new EventTarget(), { value: undefined as DataView | undefined });
+        Object.assign(connection, { connectionStates: ConnectionState.Connected, bleReader: staleReader });
+        connection.startBLEData();
+        Object.assign(connection, { bleReader: reader });
+        connection.startBLEData();
+        const emit = (source: typeof reader, data: Uint8Array) => {
+            const backing = Uint8Array.from([255, ...data, 255]);
+            source.value = new DataView(backing.buffer, 1, data.length);
+            source.dispatchEvent(new Event('characteristicvaluechanged'));
+        };
+        const ingest = (data: Uint8Array) =>
+            (connection as unknown as MutableBluetoothConnection).processRuntimeUARTData(data);
+        vi.spyOn(connection, 'getToRaw').mockResolvedValue();
+        const packetListener = vi.fn();
+        connection.onRuntimeData(packetListener);
+        const response = encoder.encode('\x04>OKtag:55\r\n# Bogotá 🐍\n__XRPMA__:aa55300055aa\nTAG_END:abc\x04\x04>');
+        vi.spyOn(connection, 'writeToDevice').mockImplementation(async (command) => {
+            if (command === '\x04') {
+                emit(staleReader, encoder.encode('stale'));
+                for (const byte of response) {
+                    emit(reader, Uint8Array.of(byte));
+                    const data = await connection.getBLEData();
+                    if (data) ingest(data);
+                }
+            } else if (command === '\r\x02') {
+                ingest(encoder.encode('MicroPython\r\nType help\r\n>>> '));
+            }
+        });
+        expect(Array.from(await connection.readRawFileResponse('print()', 'TAG_END:'))).toEqual(Array.from(response));
+        expect(packetListener).not.toHaveBeenCalled();
+        ingest(encoder.encode('__XRPMA__:aa55300055aa\n'));
+        expect(packetListener).toHaveBeenCalledOnce();
+    });
     it('rejects the firmware restart marker in file text, binary data and paths before writing', () => {
         const connection = new BluetoothConnection({} as ConnectionMgr, { autoReconnect: false });
         const marker = '##XRP' + 'STOP##';

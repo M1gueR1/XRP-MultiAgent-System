@@ -147,6 +147,13 @@ function NavBar({ layoutref }: NavBarProps) {
     const stoppingRef = useRef(false);
     const browserCheckRef = useRef(false);
     const multiRunSessionIdsRef = useRef<string[]>([]);
+    const bluetoothFileReads = useRef(new Set<string>());
+    const [bluetoothFileProgress, setBluetoothFileProgress] = useState<{
+        key: string;
+        name: string;
+        percent?: number;
+        remainingSeconds?: number;
+    } | null>(null);
     const runChoiceRef = useRef<HTMLDivElement>(null);
     const [isRunChoiceOpen, setRunChoiceOpen] = useState(false);
     const [runChoicePosition, setRunChoicePosition] = useState({ top: 0, right: 0 });
@@ -254,10 +261,12 @@ function NavBar({ layoutref }: NavBarProps) {
             AppMgr.getInstance().on(EventType.EVENT_OPEN_FILE, async (filePathDataJson: string) => {
                 const filePathData = JSON.parse(filePathDataJson);
                 const filename = filePathData.xrpPath.split('/').pop();
+                const app = AppMgr.getInstance();
+                const robotSessionId = app.getActiveRobotSessionId();
                 const searchParams: EdSearchParams = {
                     name: filename,
                     path: filePathData.xrpPath,
-                    robotSessionId: AppMgr.getInstance().getActiveRobotSessionId(),
+                    robotSessionId,
                 };
                 if (filename && EditorMgr.getInstance().hasEditorSessionByName(searchParams)) {
                     EditorMgr.getInstance().SelectEditorTabByName(searchParams);
@@ -271,8 +280,79 @@ function NavBar({ layoutref }: NavBarProps) {
                     gparentId: filePathData.gparentId,
                     name: filename || '',
                     filetype: fileType,
-                    robotSessionId: AppMgr.getInstance().getActiveRobotSessionId(),
+                    robotSessionId,
                 };
+                const connection = app.getConnection();
+                if (!authService.isLogin && fileType === FileType.PYTHON &&
+                    app.getConnectionType() === ConnectionType.BLUETOOTH) {
+                    const key = JSON.stringify([robotSessionId, mewFileData.path]);
+                    const captureDiagnostic = /^lectura_bluetooth_larga(?:\s*\(\d+\))?\.py$/i.test(mewFileData.name) &&
+                        new URLSearchParams(window.location.search).get('bleReadDiagnostic') === '1';
+                    const sameRobotSelected = () => app.getConnection() === connection &&
+                        app.getActiveRobotSessionId() === robotSessionId;
+                    const openBluetoothFile = async (capture: boolean) => {
+                        if (bluetoothFileReads.current.has(key)) return;
+                        bluetoothFileReads.current.add(key);
+                        let diagnosticJson: string | undefined;
+                        try {
+                            if (!sameRobotSelected()) {
+                                throw new Error('Select the original XRP and open the file again.');
+                            }
+                            if (!app.isActiveIDERobotReady() || app.getActiveRobotRuntimeState() !== 'idle') {
+                                throw new Error('Wait for this XRP to finish connecting or running before opening a file.');
+                            }
+                            const commands = CommandToXRPMgr.getInstance();
+                            if (commands.BUSY) throw new Error('The XRP is busy. Wait for the current operation to finish.');
+                            const startedAt = performance.now();
+                            setBluetoothFileProgress({ key, name: mewFileData.name });
+                            const bytes = await commands.openBluetoothFile(
+                                mewFileData.path,
+                                connection,
+                                capture ? (json) => { diagnosticJson = json; } : undefined,
+                                (verified, total) => {
+                                    const elapsedSeconds = (performance.now() - startedAt) / 1000;
+                                    setBluetoothFileProgress({
+                                        key,
+                                        name: mewFileData.name,
+                                        percent: total === 0 ? 100 : Math.floor(verified / total * 100),
+                                        remainingSeconds: verified > 0 && verified < total
+                                            ? Math.ceil(elapsedSeconds * (total - verified) / verified)
+                                            : undefined,
+                                    });
+                                },
+                            );
+                            if (sameRobotSelected()) {
+                                mewFileData.content = new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(bytes));
+                                const tabId = CreateEditorTab(mewFileData, layoutref);
+                                setActiveTab(tabId);
+                            }
+                            if (diagnosticJson) {
+                                setDialogContent(<AlertDialog
+                                    alertMessage="The XRP file read completed."
+                                    diagnosticJson={diagnosticJson}
+                                    toggleDialog={toggleDialog}
+                                />);
+                                if (!dialogRef.current?.open) dialogRef.current?.showModal();
+                            }
+                        } catch (error) {
+                            setDialogContent(<AlertDialog
+                                alertMessage={error instanceof Error ? error.message : String(error)}
+                                diagnosticJson={diagnosticJson}
+                                onCaptureDiagnostic={diagnosticJson === undefined && sameRobotSelected() ? () => {
+                                    toggleDialog();
+                                    void openBluetoothFile(true);
+                                } : undefined}
+                                toggleDialog={toggleDialog}
+                            />);
+                            if (!dialogRef.current?.open) dialogRef.current?.showModal();
+                        } finally {
+                            setBluetoothFileProgress((progress) => progress?.key === key ? null : progress);
+                            bluetoothFileReads.current.delete(key);
+                        }
+                    };
+                    await openBluetoothFile(captureDiagnostic);
+                    return;
+                }
                 const tabId = CreateEditorTab(mewFileData, layoutref);
                 setActiveTab(tabId);
                 // Need to access the connection status directly from the manager because the React isConnected state available
@@ -2019,6 +2099,22 @@ function NavBar({ layoutref }: NavBarProps) {
                         </footer>
                     </div>
                 </div>
+            )}
+            {bluetoothFileProgress && (
+                <aside className="fixed inset-0 z-50 m-auto h-fit w-72 max-w-[calc(100vw-2rem)] rounded-lg border border-mountain-mist-500 bg-shark-950 p-3 text-white shadow-lg">
+                    <p className="break-words text-sm font-semibold">Opening {bluetoothFileProgress.name}</p>
+                    <progress
+                        aria-label={`Opening ${bluetoothFileProgress.name}`}
+                        max={100}
+                        value={bluetoothFileProgress.percent}
+                        className="mt-2 block h-2 w-full accent-purple-400"
+                    />
+                    <p role="status" className="mt-2 text-xs text-mountain-mist-200">
+                        {bluetoothFileProgress.percent === undefined ? 'Reading from XRP…' :
+                            bluetoothFileProgress.percent === 100 ? 'Verifying file…' :
+                                `${bluetoothFileProgress.percent}% · About ${bluetoothFileProgress.remainingSeconds} s remaining`}
+                    </p>
+                </aside>
             )}
             <Dialog isOpen={isDlgOpen} toggleDialog={toggleDialog} ref={dialogRef}>
                 {dialogContent}

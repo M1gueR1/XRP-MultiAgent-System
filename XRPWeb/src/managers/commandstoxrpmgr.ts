@@ -11,6 +11,19 @@ import { FolderItem, Versions } from '@/utils/types';
 import AppMgr, { EventType } from '@/managers/appmgr';
 import logger from '@/utils/logger';
 
+class IncompleteBluetoothFileRead extends Error {}
+
+type BluetoothReadAttempt = {
+    offset: number;
+    requestedBytes: number;
+    blockDelayMs: number;
+    durationMs: number;
+    receivedBytes?: number[];
+    error?: string;
+};
+
+type BluetoothReadProgress = (verifiedBytes: number, totalBytes: number) => void;
+
 declare global {
     interface Window {
       // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1159,6 +1172,155 @@ export class CommandToXRPMgr {
             this.BUSY = false;
         }
 
+    }
+
+    public async openBluetoothFile(
+        filePath: string, connection: Connection | null, onDiagnostic?: (json: string) => void,
+        onProgress?: BluetoothReadProgress,
+    ): Promise<number[]> {
+        if (!connection || this.connection !== connection || !connection.isConnected()) {
+            throw new Error('The selected Bluetooth XRP changed. Open the file again.');
+        }
+        if (this.BUSY) throw new Error('The XRP is busy. Wait for the current operation to finish.');
+        const diagnostics: BluetoothReadAttempt[] | undefined = onDiagnostic ? [] : undefined;
+        this.BUSY = true;
+        try {
+            return await this.readBluetoothFile(connection, filePath, diagnostics, onProgress);
+        } finally {
+            this.BUSY = false;
+            if (diagnostics) onDiagnostic?.(JSON.stringify({
+                version: 1,
+                file: filePath.split('/').pop(),
+                attempts: diagnostics,
+            }));
+        }
+    }
+
+    private async readBluetoothFile(
+        connection: Connection, filePath: string, diagnostics?: BluetoothReadAttempt[],
+        onProgress?: BluetoothReadProgress,
+    ): Promise<number[]> {
+        let blockDelayMs = 0;
+        const read = async (offset: number, limit: number) => {
+            const startedAt = performance.now();
+            const attempt: BluetoothReadAttempt | undefined = diagnostics
+                ? { offset, requestedBytes: limit, blockDelayMs, durationMs: 0 } : undefined;
+            try {
+                return await this.readBluetoothFileChunk(connection, filePath, offset, limit, blockDelayMs, attempt);
+            } catch (error) {
+                if (attempt) attempt.error = error instanceof Error ? error.message : String(error);
+                throw error;
+            } finally {
+                if (attempt) {
+                    attempt.durationMs = Math.round(performance.now() - startedAt);
+                    diagnostics?.push(attempt);
+                }
+            }
+        };
+        const readWithRetry = async (offset: number) => {
+            for (;;) {
+                try {
+                    return await read(offset, 4096);
+                } catch (error) {
+                    const retryable = error instanceof IncompleteBluetoothFileRead ||
+                        (error instanceof DOMException && error.name === 'TimeoutError');
+                    if (!retryable || !connection.isConnected()) throw error;
+                    if (blockDelayMs === 150) return read(offset, 1024);
+                    if (blockDelayMs === 75) {
+                        blockDelayMs = 150;
+                        return read(offset, 1024);
+                    }
+                    blockDelayMs = 75;
+                }
+            }
+        };
+        const first = await readWithRetry(0);
+        const bytes = new Uint8Array(first.size);
+        bytes.set(first.bytes);
+        onProgress?.(first.bytes.length, bytes.length);
+        for (let offset = first.bytes.length; offset < bytes.length;) {
+            const chunk = await readWithRetry(offset);
+            if (chunk.size !== bytes.length) throw new Error('The file changed on the XRP during the read.');
+            bytes.set(chunk.bytes, offset);
+            offset += chunk.bytes.length;
+            onProgress?.(offset, bytes.length);
+        }
+        if (await this.bluetoothFileDigest(bytes) !== first.fileDigest) {
+            throw new Error('The assembled file does not match the copy on the XRP. Try opening it again.');
+        }
+        return Array.from(bytes);
+    }
+
+    private async readBluetoothFileChunk(
+        connection: Connection, filePath: string, offset: number, limit: number, blockDelayMs: number,
+        attempt?: BluetoothReadAttempt,
+    ) {
+        const tag = `XRP_FILE_${crypto.randomUUID().replace(/-/g, '')}`;
+        const endMarker = `${tag}_END:`;
+        const path = Array.from(new TextEncoder().encode(filePath)).join(',');
+        const script = `import sys
+try:
+    import hashlib
+except ImportError:
+    import uhashlib as hashlib
+try:
+    import binascii
+except ImportError:
+    import ubinascii as binascii
+digest = hashlib.sha256()
+with open(bytes([${path}]).decode(), 'rb') as file:
+    file.seek(0, 2)
+    size = file.tell()
+    whole = ''
+    if ${offset} == 0:
+        file.seek(0)
+        whole_digest = hashlib.sha256()
+        while True:
+            chunk = file.read(512)
+            if not chunk:
+                break
+            whole_digest.update(chunk)
+        whole = binascii.hexlify(whole_digest.digest()).decode()
+    file.seek(${offset})
+    remaining = min(${limit}, max(0, size - ${offset}))
+    ${blockDelayMs ? 'import time\n    time.sleep_ms(150)' : ''}
+    while remaining:
+        chunk = file.read(min(200, remaining))
+        if not chunk:
+            break
+        remaining -= len(chunk)
+        digest.update(chunk)
+        sys.stdout.buffer.write(chunk)
+        ${blockDelayMs ? `time.sleep_ms(${blockDelayMs})` : ''}
+    sys.stdout.write('${endMarker}%d:%d:%s:%s' % (size, ${offset}, whole, binascii.hexlify(digest.digest()).decode()))
+`;
+        const response = await connection.readRawFileResponse(script, endMarker);
+        if (attempt) attempt.receivedBytes = Array.from(response);
+        // The trailer locates the raw bytes even if the console preamble was lost.
+        // Latin-1 preserves one character per byte when calculating the offsets.
+        const framed = new TextDecoder('latin1').decode(response);
+        const confirmation = new RegExp(`${endMarker}(\\d+):(\\d+):([a-f0-9]*):([a-f0-9]{64})\\x04\\x04>`).exec(framed);
+        const incomplete = (detail: string) => new IncompleteBluetoothFileRead(
+            `The XRP returned an incomplete file at byte ${offset} (${detail}). Try opening it again.`,
+        );
+        if (!confirmation) throw incomplete('missing or damaged trailer');
+        const size = Number(confirmation[1]);
+        const fileDigest = confirmation[3];
+        if (!Number.isSafeInteger(size) || size < offset || Number(confirmation[2]) !== offset ||
+            (offset === 0 && fileDigest.length !== 64)) {
+            throw incomplete('invalid file size, offset, or checksum');
+        }
+        const end = confirmation.index;
+        const start = end - Math.min(limit, size - offset);
+        if (start < 0) throw incomplete('incorrect byte count');
+        const bytes = response.slice(start, end);
+        if (await this.bluetoothFileDigest(bytes) !== confirmation[4]) throw incomplete('checksum mismatch');
+        return { size, bytes, fileDigest };
+    }
+
+    private async bluetoothFileDigest(bytes: Uint8Array): Promise<string> {
+        const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+        return Array.from(digest, (byte) => byte.toString(16).padStart(2, '0')).join('');
     }
     
 

@@ -1,6 +1,7 @@
 import type Connection from '@/connections/connection';
 import { CommandToXRPMgr } from '@/managers/commandstoxrpmgr';
 import { describe, expect, it, vi } from 'vitest';
+import { webcrypto } from 'node:crypto';
 
 function deferred<T>() {
     let resolve!: (value: T) => void;
@@ -11,6 +12,73 @@ function deferred<T>() {
 }
 
 describe('CommandToXRPMgr session isolation', () => {
+    it('retries a missing or damaged Bluetooth range and verifies the assembled bytes', async () => {
+        const rawRead = vi.fn<Connection['readRawFileResponse']>();
+        const connection = { isConnected: () => true, readRawFileResponse: rawRead } as unknown as Connection;
+        const another = { ...connection } as Connection;
+        const commands = new CommandToXRPMgr(false);
+        commands.setConnection(connection);
+        const encoder = new TextEncoder();
+        const payload = encoder.encode('# Bogotá 🐍\r\nimport time\n' + '# ñ café example\n'.repeat(1500));
+        const checksum = async (bytes: Uint8Array) =>
+            Array.from(new Uint8Array(await webcrypto.subtle.digest('SHA-256', bytes)),
+                (byte) => byte.toString(16).padStart(2, '0')).join('');
+        let stored = payload;
+        let simulateLoss = true;
+        let failEveryRead = false;
+        rawRead.mockImplementation(async (script, endMarker) => {
+            const range = /file\.seek\((\d+)\)\n    remaining = min\((\d+)/.exec(script)!;
+            const offset = Number(range[1]);
+            const limit = Number(range[2]);
+            const expected = stored.slice(offset, offset + limit);
+            const dropsBytes = simulateLoss && limit === 4096 &&
+                (offset === 0 ? !script.includes('time.sleep_ms(75)') :
+                    offset === 4096 && script.includes('time.sleep_ms(75)'));
+            const actual = dropsBytes || failEveryRead ? expected.slice(200) : expected;
+            const whole = offset === 0 ? await checksum(stored) : '';
+            // The first notification can be lost, including the Raw REPL OK.
+            const preamble = offset === 0 ? [] : [79, 75];
+            const end = encoder.encode(`${endMarker}${stored.length}:${offset}:${whole}:${await checksum(expected)}\x04\x04>`);
+            return Uint8Array.from([...preamble, ...actual, ...end]);
+        });
+        vi.stubGlobal('crypto', webcrypto);
+        try {
+            await expect(commands.openBluetoothFile('/same.py', another)).rejects.toThrow('XRP changed');
+            const progress = vi.fn();
+            await expect(commands.openBluetoothFile('/same.py', connection, undefined, progress))
+                .resolves.toEqual(Array.from(payload));
+            expect(progress.mock.calls.slice(0, 2)).toEqual([[4096, payload.length], [5120, payload.length]]);
+            expect(progress).toHaveBeenLastCalledWith(payload.length, payload.length);
+            expect(commands.BUSY).toBe(false);
+            expect(rawRead.mock.calls[1][0]).toContain('file.seek(0)\n    remaining = min(4096');
+            expect(rawRead.mock.calls[1][0]).toContain('sys.stdout.buffer.write(chunk)\n        time.sleep_ms(75)');
+            expect(rawRead.mock.calls[2][0]).toContain('file.seek(4096)\n    remaining = min(4096');
+            expect(rawRead.mock.calls[2][0]).toContain('sys.stdout.buffer.write(chunk)\n        time.sleep_ms(75)');
+            expect(rawRead.mock.calls[3][0]).toContain('file.seek(4096)\n    remaining = min(1024');
+            expect(rawRead.mock.calls[3][0]).toContain('sys.stdout.buffer.write(chunk)\n        time.sleep_ms(150)');
+            expect(rawRead.mock.calls[4][0]).toContain('file.seek(5120)\n    remaining = min(4096');
+            expect(rawRead.mock.calls[4][0]).toContain('sys.stdout.buffer.write(chunk)\n        time.sleep_ms(150)');
+            failEveryRead = true;
+            const report = vi.fn();
+            await expect(commands.openBluetoothFile('/lectura_bluetooth_larga.py', connection, report))
+                .rejects.toThrow('incomplete file');
+            expect(report).toHaveBeenCalledOnce();
+            const trace = JSON.parse(report.mock.calls[0][0]);
+            expect(trace.attempts.map((attempt: { requestedBytes: number }) => attempt.requestedBytes))
+                .toEqual([4096, 4096, 1024]);
+            expect(trace.attempts.map((attempt: { blockDelayMs: number }) => attempt.blockDelayMs))
+                .toEqual([0, 75, 150]);
+            expect(trace.attempts[0].receivedBytes.length).toBeGreaterThan(0);
+            expect(commands.BUSY).toBe(false);
+            failEveryRead = false;
+            simulateLoss = false;
+            stored = new Uint8Array();
+            await expect(commands.openBluetoothFile('/empty.py', connection)).resolves.toEqual([]);
+        } finally {
+            vi.unstubAllGlobals();
+        }
+        expect(rawRead.mock.calls[2][0]).toContain('sys.stdout.buffer.write(chunk)');
+    });
     it('validates a BLE file before creating directories or opening the remote file', async () => {
         const connection = {
             isConnected: () => true,

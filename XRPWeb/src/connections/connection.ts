@@ -34,6 +34,15 @@ abstract class Connection {
     private programRun?: Promise<void>;
     private runLinkGeneration = 0;
     private collectedData: string = '';
+    private fileRead?: {
+        chunks: Uint8Array[];
+        size: number;
+        lastByteAt: number;
+        endMarker: string;
+        tail: string;
+        started: boolean;
+        done: boolean;
+    };
     private collectedRawData: number[] = [];
     private isCollectedRawData: boolean = false;
     private buffer: Uint8Array = new Uint8Array(0);
@@ -386,6 +395,7 @@ abstract class Connection {
         omitOffset: number = 0,
         waitTime: number = -1,
         runGeneration?: number,
+        requireMarker = false,
     ): Promise<string[]> {
         let waitOmitOffset = 0;
         let numTimes = waitTime;
@@ -400,8 +410,9 @@ abstract class Connection {
                     tempLines[i] == this.readUntilStr ||
                     this.readUntilStr == '' ||
                     tempLines[i].indexOf(this.readUntilStr) != -1 ||
-                    tempLines[i] == '>'
+                    (!requireMarker && tempLines[i] == '>')
                 ) {
+                    if (requireMarker && tempLines[i + 1] !== '>') break;
                     // Keyboard interrupt
                     // Wait for omitOffset lines
                     if (i > tempLines.length - omitOffset && waitOmitOffset < 5) {
@@ -446,7 +457,7 @@ abstract class Connection {
         //await this.haltUntilRead(3);
     }
 
-    async getToRaw(runGeneration?: number) {
+    async getToRaw(runGeneration?: number, requireMarker = false) {
         let lastError: unknown;
         for (let attempt = 1; attempt <= this.replTransitionAttempts; attempt += 1) {
             try {
@@ -456,7 +467,7 @@ abstract class Connection {
                 await this.writeToDevice('\r' + this.CTRL_CMD_KINTERRUPT + this.CTRL_CMD_KINTERRUPT); // ctrl-C twice: interrupt any running program
                 if (runGeneration !== undefined && runGeneration !== this.runLinkGeneration) break;
                 await this.writeToDevice('\r' + this.CTRL_CMD_RAWMODE);
-                await this.haltUntilRead(2, this.replTransitionWaitPolls, runGeneration);
+                await this.haltUntilRead(2, this.replTransitionWaitPolls, runGeneration, requireMarker);
                 if (runGeneration !== undefined && runGeneration !== this.runLinkGeneration) break;
                 if (this.readUntilMatched) {
                     await this.softReset();
@@ -579,7 +590,80 @@ abstract class Connection {
         return;
     }
 
+    /** Capture a file command before terminal decoding or packet filtering. */
+    protected collectFileReadData(bytes: Uint8Array): boolean {
+        const capture = this.fileRead;
+        if (!capture) return false;
+        if (!capture.done && bytes.length > 0) {
+            capture.chunks.push(bytes);
+            capture.size += bytes.length;
+            capture.lastByteAt = Date.now();
+            const boundary = capture.tail + this.textDecoder.decode(bytes);
+            const start = capture.started ? 0 : boundary.indexOf(capture.endMarker);
+            capture.started = start >= 0;
+            capture.done = capture.started && boundary.indexOf('\x04>', start) >= 0;
+            capture.tail = boundary.slice(capture.started ? -1 : 1 - capture.endMarker.length);
+        }
+        return true;
+    }
+
+    public async readRawFileResponse(script: string, endMarker: string): Promise<Uint8Array> {
+        const generation = this.runLinkGeneration;
+        const capture = {
+            chunks: [] as Uint8Array[], size: 0, lastByteAt: Date.now(), endMarker,
+            tail: '', started: false, done: false,
+        };
+        const assertSameLink = () => {
+            if (generation !== this.runLinkGeneration || !this.isConnected()) {
+                throw new Error('The XRP disconnected while reading the file.');
+            }
+        };
+
+        let enteredRaw = false;
+        try {
+            await this.getToRaw(generation, true);
+            enteredRaw = true;
+            for (let offset = 0; offset < script.length; offset += this.XRP_SEND_BLOCK_SIZE) {
+                assertSameLink();
+                await this.writeToDevice(script.slice(offset, offset + this.XRP_SEND_BLOCK_SIZE));
+            }
+            assertSameLink();
+            capture.lastByteAt = Date.now();
+            const deadline = capture.lastByteAt + 90000;
+            this.fileRead = capture;
+            await this.writeToDevice(this.CTRL_CMD_SOFTRESET);
+            while (!capture.done) {
+                assertSameLink();
+                if (Date.now() >= deadline || Date.now() - capture.lastByteAt >= 5000) {
+                    throw new DOMException('The XRP timed out while sending the file.', 'TimeoutError');
+                }
+                await new Promise((resolve) => setTimeout(resolve, 25));
+            }
+            assertSameLink();
+            const response = new Uint8Array(capture.size);
+            let offset = 0;
+            for (const chunk of capture.chunks) {
+                response.set(chunk, offset);
+                offset += chunk.length;
+            }
+            return response;
+        } finally {
+            if (this.fileRead === capture) this.fileRead = undefined;
+            if (enteredRaw && generation === this.runLinkGeneration && this.isConnected()) {
+                try {
+                    if (!capture.done) await this.getToRaw(generation, true);
+                    await this.exitRawREPL(3, generation);
+                    assertSameLink();
+                } catch (error) {
+                    if (capture.done) throw error;
+                    this.connLogger.debug('Could not restore the XRP console after a file read: %s', error);
+                }
+            }
+        }
+    }
+
     protected invalidateProgramRun(): void {
+        this.fileRead = undefined;
         this.runLinkGeneration += 1;
         this.programRun = undefined;
         this.isRunBusy = false;

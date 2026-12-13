@@ -123,15 +123,9 @@ export class BluetoothConnection extends Connection {
             this.bleReader.addEventListener('characteristicvaluechanged', (event) => {
             const charEvent = event as Event & { target: BluetoothRemoteGATTCharacteristic };
             const value = charEvent.target.value;
-            //if(this.DEBUG_CONSOLE_ON) this.connLogger.debug(this.TEXT_DECODER.decode(value));
-            if (this.bleData == null) {
-                this.bleData = new Uint8Array(value!.buffer); //just in case the resolve is not ready
-            } else {
-                this.bleData = this.concatUint8Arrays(
-                    this.bleData,
-                    new Uint8Array(value!.buffer),
-                );
-            }
+            if (!value || charEvent.target !== this.bleReader) return;
+            const bytes = new Uint8Array(value.buffer, value.byteOffset, value.byteLength).slice();
+            this.bleData = this.bleData === null ? bytes : this.concatUint8Arrays(this.bleData, bytes);
             if (this.bleDataResolveFunc) {
                 this.bleDataResolveFunc(this.bleData);
                 this.bleDataResolveFunc = null;
@@ -187,6 +181,7 @@ export class BluetoothConnection extends Connection {
                 const data = this.bleData;
                 this.bleData = null;
                 resolve(data);
+                return;
             }
             const timeoutId = setTimeout(() => {
                 this.bleDataResolveFunc = null; // Clear reference
@@ -629,6 +624,7 @@ export class BluetoothConnection extends Connection {
     }
 
     private processRuntimeUARTData(values: Uint8Array): void {
+        if (this.collectFileReadData(values)) return;
         const runtimeFrames = this.runtimeUARTFrameParser.push(values);
         for (const packet of runtimeFrames.packets) {
             for (const listener of this.runtimeDataListeners) listener(packet);
